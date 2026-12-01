@@ -78,7 +78,7 @@ std::string windowsError(HRESULT result) {
 
 std::string runtimeSettings() {
     std::string message;
-    for (const auto* name : {L"WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", L"WEBVIEW2_USER_DATA_FOLDER", L"WEBVIEW2_RELEASE_CHANNELS"}) {
+    for (const auto* name : {L"WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", L"WEBVIEW2_USER_DATA_FOLDER", L"WEBVIEW2_RELEASE_CHANNELS", L"WEBVIEW2_CHANNEL_SEARCH_KIND"}) {
         wchar_t value[32768] = {};
         const DWORD length = GetEnvironmentVariableW(name, value, 32768);
         if (length && length < 32768) message += "\n" + toUtf8(name) + " = " + toUtf8(value);
@@ -93,12 +93,15 @@ std::string runtimeAdvice(HRESULT result) {
     if (result == HRESULT_FROM_WIN32(ERROR_INVALID_STATE)) return "Close other applications sharing this WebView2 profile; their runtime options conflict.";
     if (result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)) return "The configured runtime path isn't supported. Use a WebView2 runtime, not the regular Edge Application folder.";
     if (result == HRESULT_FROM_WIN32(ERROR_BAD_EXE_FORMAT)) return "A runtime executable or DLL is damaged or has an incompatible architecture. Repair the WebView2 runtime.";
-    if (result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || result == HRESULT_FROM_WIN32(ERROR_PRODUCT_UNINSTALLED)) return "The selected runtime couldn't be found. Check overrides and repair or reinstall the Evergreen WebView2 runtime.";
+    if (result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || result == HRESULT_FROM_WIN32(ERROR_PRODUCT_UNINSTALLED)) return "No compatible runtime is available to this Windows user. Check overrides and repair or install Evergreen for this user or all users; another user's installation isn't sufficient.";
     return "Check security software for a blocked WebView2 process and repair the runtime. If needed, close the application and back up its profile folder before recreating it.";
 }
 
-template <typename F>
-F loaderFunction(const char* name) {
+std::string runtimeError(HRESULT result) {
+    return windowsError(result) + "\n" + runtimeAdvice(result) + runtimeSettings();
+}
+
+HMODULE webView2Loader() {
     static HMODULE loader = [] {
         const auto path = executableFolder() / "WebView2Loader.dll";
         HMODULE module = LoadLibraryW(path.c_str());
@@ -109,7 +112,12 @@ F loaderFunction(const char* name) {
         }
         return module;
     }();
-    FARPROC address = GetProcAddress(loader, name);
+    return loader;
+}
+
+template <typename F>
+F loaderFunction(const char* name) {
+    FARPROC address = GetProcAddress(webView2Loader(), name);
     if (!address) {
         throw std::runtime_error(std::string("WebView2Loader.dll is missing ") + name + ".");
     }
@@ -229,9 +237,9 @@ bool checkWebView(NativeWindow* native, HRESULT result, const char* operation) {
     if (SUCCEEDED(result)) {
         return true;
     }
-    std::string message = std::string(operation) + "\n" + windowsError(result);
+    std::string message = std::string(operation) + "\n" + (native->controller ? windowsError(result) : runtimeError(result));
     if (!native->controller) {
-        message += "\n" + runtimeAdvice(result) + "\nRequested profile folder: " + toUtf8(native->profileFolder.c_str()) + runtimeSettings();
+        message += "\nRequested profile folder: " + toUtf8(native->profileFolder.c_str());
     }
     failWebView(native, message);
     return false;
@@ -1133,9 +1141,7 @@ std::optional<RuntimeProblem> missingWindowingRuntime() {
     if (found) return std::nullopt;
     if (SUCCEEDED(result)) return RuntimeProblem{"The WebView2 loader returned no version string. Repair the application and runtime.", ""};
     const bool missing = result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
-    return RuntimeProblem{"WebView2 discovery failed.\n" + windowsError(result) + "\n" +
-                          (missing ? "No compatible runtime is available to this Windows user. Repair or install the Evergreen runtime for this user or all users; another user's installation isn't sufficient." : runtimeAdvice(result)) +
-                          runtimeSettings(), missing ? kWebView2Download : ""};
+    return RuntimeProblem{"WebView2 discovery failed.\n" + runtimeError(result), missing ? kWebView2Download : ""};
 }
 
 void offerLink(const std::string& message, const std::string& link) {
