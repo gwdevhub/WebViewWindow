@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <windowsx.h>
 
 #include <WebView2.h>
@@ -101,18 +102,54 @@ std::string runtimeError(HRESULT result) {
     return windowsError(result) + "\n" + runtimeAdvice(result) + runtimeSettings();
 }
 
-HMODULE webView2Loader() {
-    static HMODULE loader = [] {
-        const auto path = executableFolder() / "WebView2Loader.dll";
-        HMODULE module = LoadLibraryW(path.c_str());
-        if (!module) {
-            const DWORD error = GetLastError();
-            throw std::runtime_error("Windows couldn't load " + toUtf8(path.c_str()) + ": " + windowsError(HRESULT_FROM_WIN32(error)) +
-                                     "\nCheck file permissions, quarantine, and that the DLL and its dependencies match the application's architecture.");
+// The copy that the install step wrote or found matching. It's tried first, so the loader that loads is the one that was checked.
+std::optional<std::filesystem::path> installedLoader;
+
+// The places WebView2Loader.dll is looked for, in order: the install's copy, beside the executable, then a per-user folder for
+// programs whose executable folder can't be written. Each path is listed once.
+std::vector<std::filesystem::path> loaderCandidates() {
+    std::vector<std::filesystem::path> candidates;
+    if (installedLoader) {
+        candidates.push_back(*installedLoader);
+    }
+    candidates.push_back(executableFolder() / "WebView2Loader.dll");
+    PWSTR local = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local)) && local) {
+        candidates.push_back(std::filesystem::path(local) / applicationName() / "WebView2Loader.dll");
+    }
+    CoTaskMemFree(local);
+    std::vector<std::filesystem::path> unique;
+    for (auto& candidate : candidates) {
+        if (std::find(unique.begin(), unique.end(), candidate) == unique.end()) {
+            unique.push_back(std::move(candidate));
         }
-        return module;
-    }();
-    return loader;
+    }
+    return unique;
+}
+
+// Loads the first candidate that exists and loads. The module is kept, so later calls don't load it again.
+HMODULE webView2Loader() {
+    static HMODULE loader = nullptr;
+    if (loader) {
+        return loader;
+    }
+    std::string attempts;
+    for (const auto& candidate : loaderCandidates()) {
+        std::error_code error;
+        const std::string shown = toUtf8(candidate.c_str());
+        if (!std::filesystem::is_regular_file(candidate, error)) {
+            attempts += "\n" + shown + ": not found";
+            continue;
+        }
+        HMODULE module = LoadLibraryW(candidate.c_str());
+        if (module) {
+            loader = module;
+            return loader;
+        }
+        attempts += "\n" + shown + ": " + windowsError(HRESULT_FROM_WIN32(GetLastError()));
+    }
+    throw std::runtime_error("WebView2Loader.dll couldn't be loaded from any location:" + attempts +
+                             "\nCheck file permissions, quarantine, and that the DLL and its dependencies match the application's architecture.");
 }
 
 template <typename F>
@@ -1163,8 +1200,9 @@ void initializeTrayWindow();
 
 namespace {
 
-// Writes WebView2Loader.dll beside the executable, from resource 2 of the program, unless the copy there already matches. It's
-// staged and then moved over the old copy, so a copy that's cut short is never loaded. A program that doesn't embed the loader is
+// Writes WebView2Loader.dll from resource 2 of the program into the first candidate folder that already holds a matching copy or
+// accepts a new one: beside the executable, then the user's application data folder. It's staged and then moved over the old
+// copy, so a copy that's cut short is never loaded. A program that doesn't embed the loader is
 // left to the runtime check, which says what's missing.
 void installWebView2Loader() {
     const HRSRC resource = FindResourceW(nullptr, MAKEINTRESOURCEW(2), MAKEINTRESOURCEW(10));
@@ -1177,33 +1215,46 @@ void installWebView2Loader() {
     if (!bytes || size == 0) {
         throw std::runtime_error("The WebView2 loader embedded in the program is empty.");
     }
-    const std::filesystem::path folder = executableFolder();
-    const std::filesystem::path target = folder / "WebView2Loader.dll";
-    std::error_code error;
-    if (std::filesystem::is_regular_file(target, error) && std::filesystem::file_size(target, error) == size) {
-        std::ifstream existing(target, std::ios::binary);
-        const std::string text((std::istreambuf_iterator<char>(existing)), std::istreambuf_iterator<char>());
-        if (text.size() == size && std::memcmp(text.data(), bytes, size) == 0) {
-            return;
+    // Each candidate folder is tried in order: the first that already holds the embedded copy, or that accepts a new one, is used.
+    std::string attempts;
+    for (const auto& target : loaderCandidates()) {
+        std::error_code error;
+        const std::string shown = toUtf8(target.c_str());
+        if (std::filesystem::is_regular_file(target, error) && std::filesystem::file_size(target, error) == size) {
+            std::ifstream existing(target, std::ios::binary);
+            const std::string text((std::istreambuf_iterator<char>(existing)), std::istreambuf_iterator<char>());
+            if (text.size() == size && std::memcmp(text.data(), bytes, size) == 0) {
+                installedLoader = target;
+                return;
+            }
         }
-    }
-    const std::filesystem::path staged = folder / "WebView2Loader.dll.new";
-    {
-        std::ofstream file(staged, std::ios::binary | std::ios::trunc);
-        file.write(bytes, static_cast<std::streamsize>(size));
-        file.close();
-        const auto actual = std::filesystem::file_size(staged, error);
-        if (!file || error || actual != size) {
-            throw std::runtime_error("The WebView2 loader couldn't be written and size-verified: " + toUtf8(staged.c_str()));
+        const std::filesystem::path folder = target.parent_path();
+        std::filesystem::create_directories(folder, error);
+        error.clear();
+        const std::filesystem::path staged = folder / "WebView2Loader.dll.new";
+        {
+            std::ofstream file(staged, std::ios::binary | std::ios::trunc);
+            file.write(bytes, static_cast<std::streamsize>(size));
+            file.close();
+            const auto actual = std::filesystem::file_size(staged, error);
+            if (!file || error || actual != size) {
+                std::error_code ignored;
+                std::filesystem::remove(staged, ignored);
+                attempts += "\n" + shown + ": couldn't be written and size-verified";
+                continue;
+            }
         }
+        std::filesystem::rename(staged, target, error);
+        if (error) {
+            std::error_code ignored;
+            std::filesystem::remove(staged, ignored);
+            attempts += "\n" + shown + ": " + error.message();
+            continue;
+        }
+        installedLoader = target;
+        return;
     }
-    std::filesystem::rename(staged, target, error);
-    if (error) {
-        const auto reason = error.message();
-        std::error_code ignored;
-        std::filesystem::remove(staged, ignored);
-        throw std::runtime_error("Couldn't replace " + toUtf8(target.c_str()) + ": " + reason);
-    }
+    throw std::runtime_error("The WebView2 loader couldn't be installed in any location:" + attempts);
 }
 
 }  // namespace
