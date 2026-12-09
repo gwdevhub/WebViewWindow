@@ -8,6 +8,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <functional>
+#include <memory>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
@@ -16,12 +19,36 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #include "WebViewWindow.h"
+#ifdef _DEBUG
+#include "DebugEndpoint.h"
+#endif  // _DEBUG
 
 // The data manager is only handed back to WebKit, so its type is opaque here. The vendored headers don't declare it.
 using WebKitWebsiteDataManager = struct _WebKitWebsiteDataManager;
 
+
+#ifdef _DEBUG
+// What the debug endpoint's functions reach the page through. The view is cleared when the native window goes, so a request that arrives
+// late finds no page rather than a freed one.
+struct DebugState;
+// One script message handler the page's shim posts to, and the state its messages go to.
+struct MessageRoute {
+    DebugState* state;
+    const char* name;
+};
+struct DebugState {
+    WebKitWebView* view = nullptr;
+    WebKitUserContentManager* manager = nullptr;
+    GtkWidget* window = nullptr;
+    std::function<void(const std::string& name, const std::string& text)> message;
+    std::function<void(const std::string& url)> navigated;
+    std::function<void(const std::string& url)> finished;
+    std::vector<std::unique_ptr<MessageRoute>> routes;
+};
+#endif  // _DEBUG
 
 struct NativeWindow {
     GtkWidget* window = nullptr;
@@ -29,6 +56,11 @@ struct NativeWindow {
     std::uint64_t id = 0;
     WebKitWebView* view = nullptr;
     WebKitUserContentManager* manager = nullptr;
+#ifdef _DEBUG
+    // The debug endpoint, when the window has one. The server is declared after its state, so it is closed first.
+    std::shared_ptr<DebugState> debugState;
+    std::unique_ptr<debug::Server> debug;
+#endif  // _DEBUG
     // Set while the user drags or resizes the window: the window follows the pointer, and the frame it began with is kept here.
     bool snapping = false;
     // Set between a press and its release on the window, since a compositor may not report the button as held.
@@ -62,6 +94,40 @@ struct NativeWindow {
 };
 
 namespace {
+
+// Keeps a cache folder within its limit by removing the least recently written files, oldest first. Only regular files inside the folder
+// are removed, and symbolic links are never followed. A limit of zero keeps everything. The folder is created when it's missing.
+void trimCacheFolder(const std::filesystem::path& folder, std::uintmax_t limit) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::create_directories(folder, ec);
+    if (limit == 0) return;
+
+    struct Entry {
+        fs::path path;
+        fs::file_time_type written;
+        std::uintmax_t size = 0;
+    };
+    std::vector<Entry> files;
+    std::uintmax_t total = 0;
+    for (auto it = fs::recursive_directory_iterator(folder, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        std::error_code entryError;
+        if (it->is_symlink(entryError) || !it->is_regular_file(entryError)) continue;
+        const auto size = it->file_size(entryError);
+        const auto written = it->last_write_time(entryError);
+        if (entryError) continue;
+        files.push_back({it->path(), written, size});
+        total += size;
+    }
+    if (total <= limit) return;
+
+    std::sort(files.begin(), files.end(), [](const Entry& a, const Entry& b) { return a.written < b.written; });
+    for (const Entry& entry : files) {
+        if (total <= limit) break;
+        std::error_code removeError;
+        if (fs::remove(entry.path, removeError)) total -= entry.size;
+    }
+}
 
 // GdkRGBA's layout, which WebKitGTK reads for the page's background.
 struct RgbaColor {
@@ -110,6 +176,10 @@ struct GtkApi {
     void* (*cairo_region_create)() = nullptr;
     void (*cairo_region_destroy)(void*) = nullptr;
     int (*cairo_region_union_rectangle)(void*, const GdkRectangle*) = nullptr;
+#ifdef _DEBUG
+    int (*cairo_surface_write_to_png_stream)(void*, int (*)(void*, const unsigned char*, unsigned int), void*) = nullptr;
+    void (*cairo_surface_destroy)(void*) = nullptr;
+#endif  // _DEBUG
     guint32 (*x11_server_time)(GdkWindow*) = nullptr;
     GdkDisplay* (*window_get_display)(GdkWindow*) = nullptr;
     gsize (*x11_display_get_type)() = nullptr;
@@ -148,6 +218,18 @@ struct GtkApi {
     GtkWidget* (*web_view_new_with_user_content_manager)(WebKitUserContentManager*) = nullptr;
     void (*web_view_load_html)(WebKitWebView*, const gchar*, const gchar*) = nullptr;
     void (*web_view_load_uri)(WebKitWebView*, const gchar*) = nullptr;
+#ifdef _DEBUG
+    // The visible page as a cairo surface, which the caller frees.
+#endif  // _DEBUG
+#ifdef _DEBUG
+    void (*web_view_get_snapshot)(WebKitWebView*, int, int, GCancellable*, GAsyncReadyCallback, gpointer) = nullptr;
+#endif  // _DEBUG
+#ifdef _DEBUG
+    void* (*web_view_get_snapshot_finish)(WebKitWebView*, void*, GError**) = nullptr;
+#endif  // _DEBUG
+#ifdef _DEBUG
+    void (*error_free)(GError*) = nullptr;
+#endif  // _DEBUG
     void (*web_view_run_javascript)(WebKitWebView*, const gchar*, GCancellable*, GAsyncReadyCallback, gpointer) = nullptr;
     void (*web_view_set_background_color)(WebKitWebView*, const RgbaColor*) = nullptr;
     WebKitSettings* (*web_view_get_settings)(WebKitWebView*) = nullptr;
@@ -156,6 +238,15 @@ struct GtkApi {
     WebKitWebInspector* (*web_view_get_inspector)(WebKitWebView*) = nullptr;
     void (*web_inspector_show)(WebKitWebInspector*) = nullptr;
     gulong (*g_signal_connect_data)(gpointer, const gchar*, GCallback, gpointer, GClosureNotify, GConnectFlags) = nullptr;
+#ifdef _DEBUG
+    // The debug endpoint: running a script in the page and reading its value, and adding the console script.
+    void (*web_view_evaluate_javascript)(WebKitWebView*, const gchar*, gssize, const gchar*, const gchar*, GCancellable*, GAsyncReadyCallback,
+                                         gpointer) = nullptr;
+    // A WebKitUserScript, and the injection options: all frames or the top frame only, and at document start or end (0 is the first of each).
+    void* (*user_script_new)(const gchar*, int, int, const gchar* const*, const gchar* const*) = nullptr;
+    void (*user_script_unref)(void*) = nullptr;
+    void (*user_content_manager_add_script)(WebKitUserContentManager*, void*) = nullptr;
+#endif  // _DEBUG
     void (*g_free)(gpointer) = nullptr;
     void* (*status_icon_new_from_pixbuf)(GdkPixbuf*) = nullptr;
     void (*status_icon_set_tooltip_text)(void*, const gchar*) = nullptr;
@@ -174,6 +265,9 @@ struct GtkApi {
     WebKitWebContext* (*web_view_get_context)(WebKitWebView*) = nullptr;
     // A context whose data folders are chosen (see contextForDataFolder). variadic: the property names and values, then nullptr.
     WebKitWebsiteDataManager* (*website_data_manager_new)(const char*, ...) = nullptr;
+    const gchar* (*website_data_manager_get_base_data_directory)(WebKitWebsiteDataManager*) = nullptr;
+    WebKitWebContext* (*web_context_get_default)() = nullptr;
+    WebKitWebsiteDataManager* (*web_context_get_website_data_manager)(WebKitWebContext*) = nullptr;
     WebKitWebContext* (*web_context_new_with_website_data_manager)(WebKitWebsiteDataManager*) = nullptr;
     // WebKitGTK has no constructor that takes both a context and a content manager, so the view is made with g_object_new.
     gsize (*web_view_get_type)() = nullptr;   // a GType
@@ -189,6 +283,14 @@ struct GtkApi {
     gboolean (*user_media_permission_is_for_video_device)(WebKitUserMediaPermissionRequest*) = nullptr;
     const gchar* (*web_view_get_uri)(WebKitWebView*) = nullptr;
     gboolean (*g_type_check_instance_is_a)(gpointer, gsize) = nullptr;
+    // Memory limits. Optional: an older WebKitGTK without them still runs, with its defaults. The cache model takes a WebKitCacheModel value.
+    void (*web_context_set_cache_model)(WebKitWebContext*, int) = nullptr;
+    void* (*memory_pressure_settings_new)() = nullptr;
+    void (*memory_pressure_settings_free)(void*) = nullptr;
+    void (*memory_pressure_settings_set_memory_limit)(void*, guint) = nullptr;
+    void (*memory_pressure_settings_set_conservative_threshold)(void*, double) = nullptr;
+    void (*memory_pressure_settings_set_strict_threshold)(void*, double) = nullptr;
+    void (*website_data_manager_set_memory_pressure_settings)(void*) = nullptr;
 };
 
 template <typename F>
@@ -198,6 +300,12 @@ void bind(F& slot, void* library, const char* name) {
         throw std::runtime_error(std::string("WebKitGTK 4.1 is missing ") + name + ".");
     }
     slot = reinterpret_cast<F>(symbol);
+}
+
+// Like bind, but a missing symbol leaves the slot empty instead of failing.
+template <typename F>
+void bindOptional(F& slot, void* library, const char* name) {
+    slot = reinterpret_cast<F>(dlsym(library, name));
 }
 
 GtkApi loadApi() {
@@ -267,6 +375,10 @@ GtkApi loadApi() {
         bind(api.cairo_region_create, cairo, "cairo_region_create");
         bind(api.cairo_region_destroy, cairo, "cairo_region_destroy");
         bind(api.cairo_region_union_rectangle, cairo, "cairo_region_union_rectangle");
+#ifdef _DEBUG
+        bind(api.cairo_surface_write_to_png_stream, cairo, "cairo_surface_write_to_png_stream");
+        bind(api.cairo_surface_destroy, cairo, "cairo_surface_destroy");
+#endif  // _DEBUG
     }
     // Only on X11. Without it the focus request carries no time, and the window manager may refuse it.
     api.x11_server_time = reinterpret_cast<decltype(api.x11_server_time)>(dlsym(library, "gdk_x11_get_server_time"));
@@ -285,6 +397,15 @@ GtkApi loadApi() {
     bind(api.web_view_new_with_user_content_manager, library, "webkit_web_view_new_with_user_content_manager");
     bind(api.web_view_load_html, library, "webkit_web_view_load_html");
     bind(api.web_view_load_uri, library, "webkit_web_view_load_uri");
+#ifdef _DEBUG
+    bind(api.web_view_get_snapshot, library, "webkit_web_view_get_snapshot");
+#endif  // _DEBUG
+#ifdef _DEBUG
+    bind(api.web_view_get_snapshot_finish, library, "webkit_web_view_get_snapshot_finish");
+#endif  // _DEBUG
+#ifdef _DEBUG
+    bind(api.error_free, library, "g_error_free");
+#endif  // _DEBUG
     bind(api.web_view_run_javascript, library, "webkit_web_view_run_javascript");
     bind(api.web_view_get_settings, library, "webkit_web_view_get_settings");
     bind(api.settings_set_enable_developer_extras, library, "webkit_settings_set_enable_developer_extras");
@@ -292,6 +413,12 @@ GtkApi loadApi() {
     bind(api.web_view_get_inspector, library, "webkit_web_view_get_inspector");
     bind(api.web_inspector_show, library, "webkit_web_inspector_show");
     bind(api.g_signal_connect_data, library, "g_signal_connect_data");
+#ifdef _DEBUG
+    bind(api.web_view_evaluate_javascript, library, "webkit_web_view_evaluate_javascript");
+    bind(api.user_script_new, library, "webkit_user_script_new");
+    bind(api.user_script_unref, library, "webkit_user_script_unref");
+    bind(api.user_content_manager_add_script, library, "webkit_user_content_manager_add_script");
+#endif  // _DEBUG
     bind(api.g_free, library, "g_free");
     bind(api.status_icon_new_from_pixbuf, library, "gtk_status_icon_new_from_pixbuf");
     bind(api.status_icon_set_tooltip_text, library, "gtk_status_icon_set_tooltip_text");
@@ -314,6 +441,9 @@ GtkApi loadApi() {
     bind(api.web_context_initialize_notification_permissions, library, "webkit_web_context_initialize_notification_permissions");
     bind(api.web_view_get_context, library, "webkit_web_view_get_context");
     bind(api.website_data_manager_new, library, "webkit_website_data_manager_new");
+    bind(api.website_data_manager_get_base_data_directory, library, "webkit_website_data_manager_get_base_data_directory");
+    bind(api.web_context_get_default, library, "webkit_web_context_get_default");
+    bind(api.web_context_get_website_data_manager, library, "webkit_web_context_get_website_data_manager");
     bind(api.web_context_new_with_website_data_manager, library, "webkit_web_context_new_with_website_data_manager");
     bind(api.web_view_get_type, library, "webkit_web_view_get_type");
     bind(api.object_new, library, "g_object_new");
@@ -322,7 +452,51 @@ GtkApi loadApi() {
     bind(api.security_origin_new_for_uri, library, "webkit_security_origin_new_for_uri");
     bind(api.list_append, library, "g_list_append");
     bind(api.list_free, library, "g_list_free");
+    bindOptional(api.web_context_set_cache_model, library, "webkit_web_context_set_cache_model");
+    bindOptional(api.memory_pressure_settings_new, library, "webkit_memory_pressure_settings_new");
+    bindOptional(api.memory_pressure_settings_free, library, "webkit_memory_pressure_settings_free");
+    bindOptional(api.memory_pressure_settings_set_memory_limit, library, "webkit_memory_pressure_settings_set_memory_limit");
+    bindOptional(api.memory_pressure_settings_set_conservative_threshold, library, "webkit_memory_pressure_settings_set_conservative_threshold");
+    bindOptional(api.memory_pressure_settings_set_strict_threshold, library, "webkit_memory_pressure_settings_set_strict_threshold");
+    bindOptional(api.website_data_manager_set_memory_pressure_settings, library, "webkit_website_data_manager_set_memory_pressure_settings");
     return api;
+}
+
+// The context that windows with a cache folder share. WebKit can only be given a disk cache folder when a context is made, so the context is
+// built from a data manager that keeps its cache in the folder. Its data folder is WebKit's default one, so signed-in state is kept.
+// WebKit's cache model: how much of the web process's memory cache it keeps. DOCUMENT_BROWSER keeps a moderate number of resources, which
+// suits a single app that revisits the same channels; WEB_BROWSER keeps the most.
+constexpr int kCacheModelDocumentBrowser = 2;
+
+// The memory limits for WebKit's network process, in MB, and the fractions of it at which WebKit starts to free caches. They are set
+// before any data manager is made, as WebKit requires. They govern the network process only, not the web process that draws the page.
+constexpr guint kNetworkMemoryLimitMb = 512;
+constexpr double kConservativeThreshold = 0.4;
+constexpr double kStrictThreshold = 0.6;
+
+void limitNetworkMemory(const GtkApi& gtk) {
+    if (!gtk.memory_pressure_settings_new || !gtk.website_data_manager_set_memory_pressure_settings) return;
+    void* settings = gtk.memory_pressure_settings_new();
+    gtk.memory_pressure_settings_set_memory_limit(settings, kNetworkMemoryLimitMb);
+    gtk.memory_pressure_settings_set_conservative_threshold(settings, kConservativeThreshold);
+    gtk.memory_pressure_settings_set_strict_threshold(settings, kStrictThreshold);
+    gtk.website_data_manager_set_memory_pressure_settings(settings);
+    gtk.memory_pressure_settings_free(settings);
+}
+
+WebKitWebContext* cacheContext(const GtkApi& gtk, const std::filesystem::path& folder, std::uintmax_t limit) {
+    static WebKitWebContext* context = nullptr;
+    if (context) return context;
+    trimCacheFolder(folder, limit);
+    limitNetworkMemory(gtk);
+    const gchar* dataFolder = gtk.website_data_manager_get_base_data_directory(
+        gtk.web_context_get_website_data_manager(gtk.web_context_get_default()));
+    WebKitWebsiteDataManager* manager = dataFolder
+                                            ? gtk.website_data_manager_new("base-data-directory", dataFolder, "base-cache-directory", folder.c_str(), nullptr)
+                                            : gtk.website_data_manager_new("base-cache-directory", folder.c_str(), nullptr);
+    context = gtk.web_context_new_with_website_data_manager(manager);
+    if (gtk.web_context_set_cache_model) gtk.web_context_set_cache_model(context, kCacheModelDocumentBrowser);
+    return context;
 }
 
 const GtkApi& api() {
@@ -560,6 +734,16 @@ gboolean onDeleteEvent(GtkWidget*, GdkEvent*, gpointer data) {
 }  // namespace
 
 void NativeWindowDeleter::operator()(NativeWindow* native) const {
+#ifdef _DEBUG
+    if (native && native->debugState) {
+        native->debugState->view = nullptr;
+        native->debugState->manager = nullptr;
+        native->debugState->window = nullptr;
+        native->debugState->message = nullptr;
+        native->debugState->navigated = nullptr;
+        native->debugState->finished = nullptr;
+    }
+#endif  // _DEBUG
     if (native && native->window) {
         api().widget_destroy(native->window);
     }
@@ -588,6 +772,9 @@ WebKitWebContext* contextForDataFolder(const std::filesystem::path& folder) {
     contexts[key] = context;
     return context;
 }
+#ifdef _DEBUG
+void startDebugEndpoint(const GtkApi& gtk, NativeWindow& native, std::uint16_t port);
+#endif  // _DEBUG
 
 void WebViewWindow::platformOpen() {
     ensureGtk();
@@ -671,12 +858,17 @@ void WebViewWindow::platformOpen() {
     gtk.g_signal_connect_data(native.manager, "script-message-with-reply-received::host",
                               reinterpret_cast<GCallback>(onScriptMessage), this, nullptr, static_cast<GConnectFlags>(0));
     gtk.user_content_manager_register_script_message_handler_with_reply(native.manager, "host", nullptr);
-    if (options_.webViewDataFolder.empty()) {
-        native.view = reinterpret_cast<WebKitWebView*>(gtk.web_view_new_with_user_content_manager(native.manager));
-    } else {
+    if (!options_.webViewDataFolder.empty()) {
         WebKitWebContext* own = contextForDataFolder(options_.webViewDataFolder);
         native.view = reinterpret_cast<WebKitWebView*>(gtk.object_new(gtk.web_view_get_type(), "web-context", own,
                                                                       "user-content-manager", native.manager, nullptr));
+    } else if (!options_.webCacheFolder.empty()) {
+        // The view is built with the cache's context and the same content manager.
+        native.view = reinterpret_cast<WebKitWebView*>(gtk.object_new(gtk.web_view_get_type(), "web-context",
+                                                                      cacheContext(gtk, options_.webCacheFolder, options_.webCacheLimit),
+                                                                      "user-content-manager", native.manager, nullptr));
+    } else {
+        native.view = reinterpret_cast<WebKitWebView*>(gtk.web_view_new_with_user_content_manager(native.manager));
     }
     if (options_.hardwareAcceleration) {
         WebKitHardwareAccelerationPolicy policy = WEBKIT_HARDWARE_ACCELERATION_POLICY_ON_DEMAND;
@@ -700,6 +892,9 @@ void WebViewWindow::platformOpen() {
         gtk.cairo_region_destroy(empty);
     }
     gtk.container_add(reinterpret_cast<GtkContainer*>(native.window), reinterpret_cast<GtkWidget*>(native.view));
+#ifdef _DEBUG
+    if (options_.debugPort != 0) startDebugEndpoint(gtk, native, options_.debugPort);
+#endif  // _DEBUG
     gtk.g_signal_connect_data(native.view, "web-process-crashed", reinterpret_cast<GCallback>(onWebProcessCrashed), this,
                               nullptr, static_cast<GConnectFlags>(0));
     WebKitWebContext* context = gtk.web_view_get_context(native.view);
@@ -741,6 +936,135 @@ void WebViewWindow::platformOpen() {
         gtk.web_view_load_html(native.view, html().c_str(), nullptr);
     }
 }
+
+#ifdef _DEBUG
+// Messages from the page's shim, with the name of the handler they came through.
+void onPageMessage(WebKitUserContentManager*, JSCValue* value, WebKitUserMessage*, gpointer data) {
+    auto* route = static_cast<MessageRoute*>(data);
+    char* text = api().jsc_value_to_string(value);
+    if (!text) return;
+    const std::string body = text;
+    api().g_free(text);
+    if (route->state->message) route->state->message(route->name, body);
+}
+
+// WebKit's load events (WebKitLoadEvent: started 0, redirected 1, committed 2, finished 3).
+constexpr int kLoadCommitted = 2;
+constexpr int kLoadFinished = 3;
+
+void onDebugLoadChanged(WebKitWebView* view, int event, gpointer data) {
+    auto* state = static_cast<DebugState*>(data);
+    const char* uri = api().web_view_get_uri(view);
+    const std::string address = uri ? uri : "";
+    if (event == kLoadCommitted && state->navigated) state->navigated(address);
+    if (event == kLoadFinished && state->finished) state->finished(address);
+}
+
+// A capture in progress: called on the window's thread with the PNG, or with a failure.
+struct SnapshotRequest {
+    std::function<void(bool ok, const std::string& png)> done;
+};
+
+// Collects cairo's PNG output into the string the closure points at.
+int appendPng(void* closure, const unsigned char* data, unsigned int length) {
+    static_cast<std::string*>(closure)->append(reinterpret_cast<const char*>(data), length);
+    return 0;  // CAIRO_STATUS_SUCCESS
+}
+
+void onSnapshotReady(void* source, void* result, gpointer data) {
+    std::unique_ptr<SnapshotRequest> request(static_cast<SnapshotRequest*>(data));
+    GError* error = nullptr;
+    void* surface = api().web_view_get_snapshot_finish(static_cast<WebKitWebView*>(source), result, &error);
+    if (error) api().error_free(error);
+    if (!surface) {
+        request->done(false, "");
+        return;
+    }
+    std::string png;
+    const int status = api().cairo_surface_write_to_png_stream(surface, appendPng, &png);
+    api().cairo_surface_destroy(surface);
+    request->done(status == 0 && !png.empty(), png);
+}
+
+// Runs one queued piece of work on the window's thread, then drops it. Returns false so the idle source is removed.
+gboolean runDebugTask(gpointer data) {
+    std::unique_ptr<std::function<void()>> work(static_cast<std::function<void()>*>(data));
+    (*work)();
+    return FALSE;
+}
+
+// Starts the endpoint for a native window: the page shim, its message handlers and a server on the port. The server reaches the page only
+// through the state the window keeps, which is cleared when the window goes.
+void startDebugEndpoint(const GtkApi& gtk, NativeWindow& native, std::uint16_t port) {
+    native.debugState = std::make_shared<DebugState>();
+    DebugState* state = native.debugState.get();
+    state->view = native.view;
+    state->manager = native.manager;
+    state->window = native.window;
+
+    // The shim is added first, so it runs before the page's own scripts in every load.
+    void* shim = gtk.user_script_new(debug::pageShim(), 1, 0, nullptr, nullptr);
+    gtk.user_content_manager_add_script(native.manager, shim);
+    gtk.user_script_unref(shim);
+
+    for (const char* name : {"dwConsole", "dwResult", "dwFetch"}) {
+        state->routes.push_back(std::make_unique<MessageRoute>(MessageRoute{state, name}));
+        const std::string signal = std::string("script-message-with-reply-received::") + name;
+        gtk.g_signal_connect_data(native.manager, signal.c_str(), reinterpret_cast<GCallback>(onPageMessage), state->routes.back().get(),
+                                  nullptr, static_cast<GConnectFlags>(0));
+        gtk.user_content_manager_register_script_message_handler_with_reply(native.manager, name, nullptr);
+    }
+    gtk.g_signal_connect_data(native.view, "load-changed", reinterpret_cast<GCallback>(onDebugLoadChanged), state, nullptr,
+                              static_cast<GConnectFlags>(0));
+
+    // The host functions hold the state, so a call made after the window has gone finds the view cleared rather than freed.
+    debug::Host host;
+    host.runOnThread = [](std::function<void()> work) { api().idle_add(runDebugTask, new std::function<void()>(std::move(work))); };
+    host.runScript = [keep = native.debugState](const std::string& script) {
+        if (keep->view) api().web_view_evaluate_javascript(keep->view, script.c_str(), -1, nullptr, nullptr, nullptr, nullptr, nullptr);
+    };
+    host.url = [keep = native.debugState]() -> std::string {
+        if (!keep->view) return {};
+        const char* uri = api().web_view_get_uri(keep->view);
+        return uri ? uri : "";
+    };
+    host.navigate = [keep = native.debugState](const std::string& url) {
+        if (keep->view) api().web_view_load_uri(keep->view, url.c_str());
+    };
+    host.addInitScript = [keep = native.debugState](const std::string& source) {
+        if (!keep->manager) return;
+        void* script = api().user_script_new(source.c_str(), 1, 0, nullptr, nullptr);
+        api().user_content_manager_add_script(keep->manager, script);
+        api().user_script_unref(script);
+    };
+
+    host.snapshot = [keep = native.debugState](std::function<void(bool, const std::string&)> done) {
+        if (!keep->view) {
+            done(false, "");
+            return;
+        }
+        api().web_view_get_snapshot(keep->view, 0, 0, nullptr, reinterpret_cast<GAsyncReadyCallback>(onSnapshotReady), new SnapshotRequest{std::move(done)});
+    };
+    host.resize = [keep = native.debugState](int width, int height) {
+        if (!keep->window || width <= 0 || height <= 0) return;
+        // A maximised window keeps its size, so it is restored first.
+        auto* window = reinterpret_cast<GtkWindow*>(keep->window);
+        if (api().window_is_maximized && api().window_is_maximized(window)) api().window_unmaximize(window);
+        api().window_resize(window, width, height);
+    };
+
+    native.debug = std::make_unique<debug::Server>(port, std::move(host));
+    if (!native.debug->listening()) {
+        std::fprintf(stderr, "The debug endpoint couldn't listen on 127.0.0.1:%u.\n", static_cast<unsigned>(port));
+        native.debug.reset();
+        return;
+    }
+    debug::Server* server = native.debug.get();
+    state->message = [server](const std::string& name, const std::string& text) { server->pageMessage(name, text); };
+    state->navigated = [server](const std::string& url) { server->pageNavigated(url); };
+    state->finished = [server](const std::string& url) { server->pageFinished(url); };
+}
+#endif  // _DEBUG
 
 void WebViewWindow::platformUnload() {
     native_.reset();

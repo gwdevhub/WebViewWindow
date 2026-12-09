@@ -48,6 +48,8 @@ elseif(APPLE)
 else()
     find_package(Threads REQUIRED)
     target_sources(webview_window PRIVATE platform/linux/WebViewWindow.cpp)
+    # The debug endpoint exists only in Debug builds, where _DEBUG is defined.
+    target_sources(webview_window PRIVATE $<$<CONFIG:Debug>:${CMAKE_CURRENT_SOURCE_DIR}/platform/linux/DebugEndpoint.cpp>)
     # GTK and WebKitGTK are opened at runtime, so only their headers are needed to build.
     target_include_directories(webview_window PRIVATE third_party/gtk/include)
     target_link_libraries(webview_window PUBLIC ${CMAKE_DL_LIBS} Threads::Threads)

@@ -68,9 +68,21 @@ struct WindowOptions {
     bool clickThrough = false;
     // The page's hardware acceleration policy. Unset leaves WebKit's default in place.
     std::optional<HardwareAcceleration> hardwareAcceleration;
+    // The folder WebKit keeps its disk cache in, on Linux. Empty leaves WebKit's own folder. Before the first page loads, the folder is
+    // trimmed to webCacheLimit bytes by removing the least recently written files, and WebKit is pointed at it. The cache is shared by
+    // every window of the program, so the first window that sets these decides them. The cache can grow past the limit while the program
+    // runs; it is trimmed again the next time the program starts. Zero for the limit means no limit. Windows ignores both. A data folder
+    // (below) takes precedence when both are set.
+    std::filesystem::path webCacheFolder;
+    std::uintmax_t webCacheLimit = 0;
     // The folder the page keeps its profile and caches in: WebView2's on Windows, WebKit's on Linux. Empty means the platform's default: a
     // folder beside the executable on Windows, and WebKit's own folder on Linux. Not read on macOS.
     std::filesystem::path webViewDataFolder;
+#ifdef _DEBUG
+    // A localhost debug endpoint for the page, on this port (127.0.0.1 only). Zero means none. It runs JavaScript in the page for any local
+    // client that connects, so it is for development. Linux only; other platforms ignore it. See platform/linux/DebugEndpoint.h.
+    std::uint16_t debugPort = 0;
+#endif  // _DEBUG
     // How long a page may take to report that it's ready before the window fails. Zero means no limit.
     std::chrono::seconds startupTimeout = std::chrono::seconds(10);
 };
