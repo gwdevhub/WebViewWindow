@@ -112,6 +112,10 @@ WebViewWindow::WebViewWindow(WindowOptions options)
 }
 
 WebViewWindow::~WebViewWindow() {
+    // A window in a helper process has to tell the helper to drop its web view, or the helper keeps it.
+    if (remoteId_ != 0) {
+        platformUnload();
+    }
     liveWindows().erase(this);
 }
 
@@ -380,6 +384,10 @@ void WebViewWindow::runScript(const std::string& script) {
 }
 
 void WebViewWindow::receive(const std::string& text) {
+    if (mirror_) {
+        mirrorEvent("message", text);
+        return;
+    }
     Request request;
     std::string error;
     if (!Request::parse(text, request, error)) {
@@ -419,22 +427,58 @@ void WebViewWindow::receive(const std::string& text) {
 }
 
 void WebViewWindow::notifyWebViewFailed(const std::string& message) {
+    if (mirror_) {
+        mirrorEvent("failed", message);
+        return;
+    }
     onWebViewFailure(message);
 }
 
 bool WebViewWindow::requestClose() {
+    if (mirror_) {
+        const Json answer = mirrorAsk("close", Json::array());
+        return answer.is_boolean() && answer.get<bool>();
+    }
     return allowClose();
 }
 
+void WebViewWindow::mirrorEvent(const char* event, const std::string& data) {
+    sendToHost(Json{{"t", "ev"}, {"win", remoteId_}, {"ev", event}, {"m", data}});
+}
+
+Json WebViewWindow::mirrorAsk(const char* question, const Json& args) {
+    return askHost(Json{{"t", "ask"}, {"win", remoteId_}, {"q", question}, {"args", args}});
+}
+
+void WebViewWindow::beforeFirstShow() {
+    if (mirror_) {
+        mirrorAsk("beforeFirstShow", Json::array());
+        return;
+    }
+    onBeforeFirstShow();
+}
+
 void WebViewWindow::notifyClosed() {
+    if (mirror_) {
+        mirrorEvent("closed");
+        return;
+    }
     onClosed();
 }
 
 void WebViewWindow::notifyFocusLost() {
+    if (mirror_) {
+        mirrorEvent("focusLost");
+        return;
+    }
     onFocusLost();
 }
 
 void WebViewWindow::notifyFrameChanged() {
+    if (mirror_) {
+        mirrorEvent("frameChanged");
+        return;
+    }
     onFrameChanged();
 }
 
@@ -460,10 +504,21 @@ std::optional<std::filesystem::path> chooseDownloadPath(const std::string& sugge
 }
 
 std::optional<bool> WebViewWindow::decidePermission(PagePermission permission, const std::string& pageUrl) {
+    if (mirror_) {
+        const Json answer = mirrorAsk("permission", Json::array({static_cast<int>(permission), pageUrl}));
+        if (answer.is_boolean()) {
+            return answer.get<bool>();
+        }
+        return std::nullopt;
+    }
     return onPermissionRequest(permission, pageUrl);
 }
 
 void WebViewWindow::notifyPageLoaded() {
+    if (mirror_) {
+        mirrorEvent("loaded");
+        return;
+    }
     if (options_.resizeEdges && options_.resizable && !options_.autosize) {
         platformRunScript(resizeEdgesScript());
     }
