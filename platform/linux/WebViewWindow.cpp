@@ -21,6 +21,15 @@
 #include <system_error>
 #include <vector>
 
+#include <cerrno>
+#include <climits>
+#include <csignal>
+#include <cstring>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include "WebViewWindow.h"
 #ifdef _DEBUG
 #include "DebugEndpoint.h"
@@ -91,6 +100,25 @@ struct NativeWindow {
     // a window against the size it holds, so a move sent before the size lands against the old one.
     std::optional<std::pair<int, int>> pendingSize;
     std::optional<std::pair<int, int>> pendingMove;
+};
+
+// The helper process (see the section at the end of this file). The program's copy of a window forwards its platform calls to the
+// helper, and the helper's mirror of the window does the work.
+struct RemoteAccess {
+    static Json call(const WebViewWindow& window, const char* function, const Json& args);
+    static std::optional<ScreenRect> frame(const WebViewWindow& window);
+    static bool containsPointer(const WebViewWindow& window);
+    static void open(WebViewWindow& window);
+    static void unload(WebViewWindow& window);
+    // Runs one of the platform calls on a mirror, in the helper.
+    static Json invoke(WebViewWindow& window, const std::string& function, const Json& args);
+    static std::optional<std::filesystem::path> askDownload(const std::string& suggestedName);
+    // A mirror in the helper: created for an open request, and destroyed for an unload.
+    static WebViewWindow* openMirror(const Json& message, std::uint64_t window);
+    static void unloadMirror(WebViewWindow& mirror);
+    // The program's copy loses its helper, or the first-show hook runs in the program for a mirror's question.
+    static void detach(WebViewWindow& window) { window.remoteId_ = 0; }
+    static void answerFirstShow(WebViewWindow& window) { window.onBeforeFirstShow(); }
 };
 
 namespace {
@@ -198,6 +226,8 @@ struct GtkApi {
     void (*main_loop)() = nullptr;
     void (*main_quit)() = nullptr;
     guint (*idle_add)(GSourceFunc, gpointer) = nullptr;
+    guint (*unix_fd_add)(gint, int, gboolean (*)(gint, int, gpointer), gpointer) = nullptr;
+    gboolean (*source_remove)(guint) = nullptr;
     guint (*timeout_add)(guint, GSourceFunc, gpointer) = nullptr;
     GdkDisplay* (*display_get_default)() = nullptr;
     void (*display_get_pointer)(void*, void*, gint*, gint*, guint*) = nullptr;
@@ -309,10 +339,10 @@ void bindOptional(F& slot, void* library, const char* name) {
 }
 
 GtkApi loadApi() {
-    // The WebKitGTK library depends on GTK and GLib, so symbols from those resolve through this handle too.
-    void* library = dlopen("libwebkit2gtk-4.1.so.0", RTLD_LAZY | RTLD_LOCAL);
+    // The GTK bindings come from libgtk, so WebKitGTK isn't loaded until a window opens (see bindWebKit).
+    void* library = dlopen("libgtk-3.so.0", RTLD_LAZY | RTLD_LOCAL);
     if (!library) {
-        throw std::runtime_error(std::string("WebKitGTK 4.1 couldn't be opened: ") + dlerror());
+        throw std::runtime_error(std::string("GTK 3 couldn't be opened: ") + dlerror());
     }
     GtkApi api;
     bind(api.init_check, library, "gtk_init_check");
@@ -363,7 +393,6 @@ GtkApi loadApi() {
     bind(api.widget_get_screen, library, "gtk_widget_get_screen");
     bind(api.screen_get_rgba_visual, library, "gdk_screen_get_rgba_visual");
     bind(api.widget_set_visual, library, "gtk_widget_set_visual");
-    bind(api.web_view_set_background_color, library, "webkit_web_view_set_background_color");
     bind(api.container_add, library, "gtk_container_add");
     bind(api.widget_show, library, "gtk_widget_show");
     bind(api.widget_show_all, library, "gtk_widget_show_all");
@@ -391,34 +420,12 @@ GtkApi loadApi() {
     bind(api.main_loop, library, "gtk_main");
     bind(api.main_quit, library, "gtk_main_quit");
     bind(api.idle_add, library, "g_idle_add");
-    bind(api.user_content_manager_new, library, "webkit_user_content_manager_new");
-    bind(api.user_content_manager_register_script_message_handler_with_reply, library,
-         "webkit_user_content_manager_register_script_message_handler_with_reply");
-    bind(api.web_view_new_with_user_content_manager, library, "webkit_web_view_new_with_user_content_manager");
-    bind(api.web_view_load_html, library, "webkit_web_view_load_html");
-    bind(api.web_view_load_uri, library, "webkit_web_view_load_uri");
-#ifdef _DEBUG
-    bind(api.web_view_get_snapshot, library, "webkit_web_view_get_snapshot");
-#endif  // _DEBUG
-#ifdef _DEBUG
-    bind(api.web_view_get_snapshot_finish, library, "webkit_web_view_get_snapshot_finish");
-#endif  // _DEBUG
+    bind(api.unix_fd_add, library, "g_unix_fd_add");
+    bind(api.source_remove, library, "g_source_remove");
 #ifdef _DEBUG
     bind(api.error_free, library, "g_error_free");
 #endif  // _DEBUG
-    bind(api.web_view_run_javascript, library, "webkit_web_view_run_javascript");
-    bind(api.web_view_get_settings, library, "webkit_web_view_get_settings");
-    bind(api.settings_set_enable_developer_extras, library, "webkit_settings_set_enable_developer_extras");
-    bind(api.settings_set_hardware_acceleration_policy, library, "webkit_settings_set_hardware_acceleration_policy");
-    bind(api.web_view_get_inspector, library, "webkit_web_view_get_inspector");
-    bind(api.web_inspector_show, library, "webkit_web_inspector_show");
     bind(api.g_signal_connect_data, library, "g_signal_connect_data");
-#ifdef _DEBUG
-    bind(api.web_view_evaluate_javascript, library, "webkit_web_view_evaluate_javascript");
-    bind(api.user_script_new, library, "webkit_user_script_new");
-    bind(api.user_script_unref, library, "webkit_user_script_unref");
-    bind(api.user_content_manager_add_script, library, "webkit_user_content_manager_add_script");
-#endif  // _DEBUG
     bind(api.g_free, library, "g_free");
     bind(api.status_icon_new_from_pixbuf, library, "gtk_status_icon_new_from_pixbuf");
     bind(api.status_icon_set_tooltip_text, library, "gtk_status_icon_set_tooltip_text");
@@ -429,38 +436,78 @@ GtkApi loadApi() {
     bind(api.menu_item_new_with_label, library, "gtk_menu_item_new_with_label");
     bind(api.menu_shell_append, library, "gtk_menu_shell_append");
     bind(api.menu_popup, library, "gtk_menu_popup");
-    bind(api.jsc_value_to_string, library, "jsc_value_to_string");
-    bind(api.permission_request_allow, library, "webkit_permission_request_allow");
-    bind(api.permission_request_deny, library, "webkit_permission_request_deny");
-    bind(api.user_media_permission_request_get_type, library, "webkit_user_media_permission_request_get_type");
-    bind(api.notification_permission_request_get_type, library, "webkit_notification_permission_request_get_type");
-    bind(api.user_media_permission_is_for_audio_device, library, "webkit_user_media_permission_is_for_audio_device");
-    bind(api.user_media_permission_is_for_video_device, library, "webkit_user_media_permission_is_for_video_device");
-    bind(api.web_view_get_uri, library, "webkit_web_view_get_uri");
     bind(api.g_type_check_instance_is_a, library, "g_type_check_instance_is_a");
-    bind(api.web_context_initialize_notification_permissions, library, "webkit_web_context_initialize_notification_permissions");
-    bind(api.web_view_get_context, library, "webkit_web_view_get_context");
-    bind(api.website_data_manager_new, library, "webkit_website_data_manager_new");
-    bind(api.website_data_manager_get_base_data_directory, library, "webkit_website_data_manager_get_base_data_directory");
-    bind(api.web_context_get_default, library, "webkit_web_context_get_default");
-    bind(api.web_context_get_website_data_manager, library, "webkit_web_context_get_website_data_manager");
-    bind(api.web_context_new_with_website_data_manager, library, "webkit_web_context_new_with_website_data_manager");
-    bind(api.web_view_get_type, library, "webkit_web_view_get_type");
     bind(api.object_new, library, "g_object_new");
-    bind(api.download_set_destination, library, "webkit_download_set_destination");
     bind(api.filename_to_uri, library, "g_filename_to_uri");
-    bind(api.security_origin_new_for_uri, library, "webkit_security_origin_new_for_uri");
     bind(api.list_append, library, "g_list_append");
     bind(api.list_free, library, "g_list_free");
-    bindOptional(api.web_context_set_cache_model, library, "webkit_web_context_set_cache_model");
-    bindOptional(api.memory_pressure_settings_new, library, "webkit_memory_pressure_settings_new");
-    bindOptional(api.memory_pressure_settings_free, library, "webkit_memory_pressure_settings_free");
-    bindOptional(api.memory_pressure_settings_set_memory_limit, library, "webkit_memory_pressure_settings_set_memory_limit");
-    bindOptional(api.memory_pressure_settings_set_conservative_threshold, library, "webkit_memory_pressure_settings_set_conservative_threshold");
-    bindOptional(api.memory_pressure_settings_set_strict_threshold, library, "webkit_memory_pressure_settings_set_strict_threshold");
-    bindOptional(api.website_data_manager_set_memory_pressure_settings, library, "webkit_website_data_manager_set_memory_pressure_settings");
     return api;
 }
+
+// The WebKitGTK functions, bound when a window first opens. WebKitGTK is large, so a program that only shows a tray icon
+// doesn't load it.
+void bindWebKit(GtkApi& api) {
+    static const bool bound = [&api] {
+        void* library = dlopen("libwebkit2gtk-4.1.so.0", RTLD_LAZY | RTLD_LOCAL);
+        if (!library) {
+            throw std::runtime_error(std::string("WebKitGTK 4.1 couldn't be opened: ") + dlerror());
+        }
+        bind(api.web_view_set_background_color, library, "webkit_web_view_set_background_color");
+        bind(api.user_content_manager_new, library, "webkit_user_content_manager_new");
+        bind(api.user_content_manager_register_script_message_handler_with_reply, library,
+             "webkit_user_content_manager_register_script_message_handler_with_reply");
+        bind(api.web_view_new_with_user_content_manager, library, "webkit_web_view_new_with_user_content_manager");
+        bind(api.web_view_load_html, library, "webkit_web_view_load_html");
+        bind(api.web_view_load_uri, library, "webkit_web_view_load_uri");
+        #ifdef _DEBUG
+        bind(api.web_view_get_snapshot, library, "webkit_web_view_get_snapshot");
+        #endif  // _DEBUG
+        #ifdef _DEBUG
+        bind(api.web_view_get_snapshot_finish, library, "webkit_web_view_get_snapshot_finish");
+        #endif  // _DEBUG
+        bind(api.web_view_run_javascript, library, "webkit_web_view_run_javascript");
+        bind(api.web_view_get_settings, library, "webkit_web_view_get_settings");
+        bind(api.settings_set_enable_developer_extras, library, "webkit_settings_set_enable_developer_extras");
+        bind(api.settings_set_hardware_acceleration_policy, library, "webkit_settings_set_hardware_acceleration_policy");
+        bind(api.web_view_get_inspector, library, "webkit_web_view_get_inspector");
+        bind(api.web_inspector_show, library, "webkit_web_inspector_show");
+        #ifdef _DEBUG
+        bind(api.web_view_evaluate_javascript, library, "webkit_web_view_evaluate_javascript");
+        bind(api.user_script_new, library, "webkit_user_script_new");
+        bind(api.user_script_unref, library, "webkit_user_script_unref");
+        bind(api.user_content_manager_add_script, library, "webkit_user_content_manager_add_script");
+        #endif  // _DEBUG
+        bind(api.jsc_value_to_string, library, "jsc_value_to_string");
+        bind(api.permission_request_allow, library, "webkit_permission_request_allow");
+        bind(api.permission_request_deny, library, "webkit_permission_request_deny");
+        bind(api.user_media_permission_request_get_type, library, "webkit_user_media_permission_request_get_type");
+        bind(api.notification_permission_request_get_type, library, "webkit_notification_permission_request_get_type");
+        bind(api.user_media_permission_is_for_audio_device, library, "webkit_user_media_permission_is_for_audio_device");
+        bind(api.user_media_permission_is_for_video_device, library, "webkit_user_media_permission_is_for_video_device");
+        bind(api.web_view_get_uri, library, "webkit_web_view_get_uri");
+        bind(api.web_context_initialize_notification_permissions, library, "webkit_web_context_initialize_notification_permissions");
+        bind(api.web_view_get_context, library, "webkit_web_view_get_context");
+        bind(api.website_data_manager_new, library, "webkit_website_data_manager_new");
+        bind(api.website_data_manager_get_base_data_directory, library, "webkit_website_data_manager_get_base_data_directory");
+        bind(api.web_context_get_default, library, "webkit_web_context_get_default");
+        bind(api.web_context_get_website_data_manager, library, "webkit_web_context_get_website_data_manager");
+        bind(api.web_context_new_with_website_data_manager, library, "webkit_web_context_new_with_website_data_manager");
+        bind(api.web_view_get_type, library, "webkit_web_view_get_type");
+        bind(api.download_set_destination, library, "webkit_download_set_destination");
+        bind(api.security_origin_new_for_uri, library, "webkit_security_origin_new_for_uri");
+        bindOptional(api.web_context_set_cache_model, library, "webkit_web_context_set_cache_model");
+        bindOptional(api.memory_pressure_settings_new, library, "webkit_memory_pressure_settings_new");
+        bindOptional(api.memory_pressure_settings_free, library, "webkit_memory_pressure_settings_free");
+        bindOptional(api.memory_pressure_settings_set_memory_limit, library, "webkit_memory_pressure_settings_set_memory_limit");
+        bindOptional(api.memory_pressure_settings_set_conservative_threshold, library, "webkit_memory_pressure_settings_set_conservative_threshold");
+        bindOptional(api.memory_pressure_settings_set_strict_threshold, library, "webkit_memory_pressure_settings_set_strict_threshold");
+        bindOptional(api.website_data_manager_set_memory_pressure_settings, library, "webkit_website_data_manager_set_memory_pressure_settings");
+        return true;
+    }();
+    (void)bound;
+}
+
+
 
 // The context that windows with a cache folder share. WebKit can only be given a disk cache folder when a context is made, so the context is
 // built from a data manager that keeps its cache in the folder. Its data folder is WebKit's default one, so signed-in state is kept.
@@ -499,9 +546,13 @@ WebKitWebContext* cacheContext(const GtkApi& gtk, const std::filesystem::path& f
     return context;
 }
 
-const GtkApi& api() {
-    static const GtkApi loaded = loadApi();
+GtkApi& mutableApi() {
+    static GtkApi loaded = loadApi();
     return loaded;
+}
+
+const GtkApi& api() {
+    return mutableApi();
 }
 
 // A Wayland client can't place or read its own window, so under Wayland the windows run through XWayland, where they can.
@@ -535,6 +586,10 @@ void ensureGtk() {
 
 // The launcher's icon, set by setApplicationIcon and given to each window as it opens.
 GdkPixbuf* applicationIcon = nullptr;
+// The icon as the program gave it, which a helper process needs to show it too.
+std::string applicationIconPng;
+// Set in the helper process. The program only needs GTK, so it doesn't load WebKitGTK at all: the helper checks that when a window opens.
+bool helperProcess = false;
 
 // The X server's time, which a window manager needs on a focus or move request. GDK_CURRENT_TIME when it isn't available.
 guint32 serverTime(GtkWidget* widget) {
@@ -643,7 +698,7 @@ void initializeNotifications(WebViewWindow& window, WebKitWebContext* context) {
 
 // WebKit asks where a download goes: the chooser answers, and WebKit's default stays in place when there's no answer.
 gboolean onDecideDestination(WebKitDownload* download, const gchar* suggestedFilename, gpointer) {
-    const std::optional<std::filesystem::path> path = chooseDownloadPath(suggestedFilename ? suggestedFilename : "");
+    const std::optional<std::filesystem::path> path = RemoteAccess::askDownload(suggestedFilename ? suggestedFilename : "");
     if (!path) {
         return FALSE;
     }
@@ -777,6 +832,10 @@ void startDebugEndpoint(const GtkApi& gtk, NativeWindow& native, std::uint16_t p
 #endif  // _DEBUG
 
 void WebViewWindow::platformOpen() {
+    if (!mirror_) {
+        RemoteAccess::open(*this);
+        return;
+    }
     ensureGtk();
     const GtkApi& gtk = api();
     native_.reset(new NativeWindow);
@@ -1067,10 +1126,18 @@ void startDebugEndpoint(const GtkApi& gtk, NativeWindow& native, std::uint16_t p
 #endif  // _DEBUG
 
 void WebViewWindow::platformUnload() {
+    if (proxied()) {
+        RemoteAccess::unload(*this);
+        return;
+    }
     native_.reset();
 }
 
 void WebViewWindow::platformPresent() {
+    if (proxied()) {
+        RemoteAccess::call(*this, "platformPresent", Json::array());
+        return;
+    }
     if (!native_ || !native_->window) {
         return;
     }
@@ -1269,6 +1336,10 @@ void beginDrag(NativeWindow* native, bool resizing, ResizeEdge edge, bool manual
 // A confined window on X11 is moved by the library, so it stays inside the work area as it's dragged. Otherwise the window manager
 // does the drag, which is the only way a window can go past the work area while it's being dragged.
 void WebViewWindow::platformBeginMove() {
+    if (proxied()) {
+        RemoteAccess::call(*this, "platformBeginMove", Json::array());
+        return;
+    }
     if (!native_ || !native_->window) {
         return;
     }
@@ -1285,6 +1356,14 @@ void WebViewWindow::platformBeginMove() {
 // The window takes the pointer only over the rectangles, in the window's units. An empty list lets all of it through, as
 // clickThrough does. The shape is set on the realized window, and GTK copies the region, so it's released straight after.
 void WebViewWindow::platformSetInputRegion(const std::vector<ScreenRect>& rects) {
+    if (proxied()) {
+        Json list = Json::array();
+        for (const ScreenRect& rect : rects) {
+            list.push_back(Json{{"x", rect.x}, {"y", rect.y}, {"w", rect.width}, {"h", rect.height}});
+        }
+        RemoteAccess::call(*this, "platformSetInputRegion", Json::array({list}));
+        return;
+    }
     if (!native_ || !native_->window || !api().cairo_region_create || !api().cairo_region_union_rectangle) {
         return;
     }
@@ -1299,6 +1378,10 @@ void WebViewWindow::platformSetInputRegion(const std::vector<ScreenRect>& rects)
 }
 
 void WebViewWindow::platformBeginResize(ResizeEdge edge) {
+    if (proxied()) {
+        RemoteAccess::call(*this, "platformBeginResize", Json::array({static_cast<int>(edge)}));
+        return;
+    }
     if (!native_ || !native_->window) {
         return;
     }
@@ -1313,12 +1396,20 @@ void WebViewWindow::platformBeginResize(ResizeEdge edge) {
 }
 
 void WebViewWindow::platformMinimize() {
+    if (proxied()) {
+        RemoteAccess::call(*this, "platformMinimize", Json::array());
+        return;
+    }
     if (native_ && native_->window) {
         api().window_iconify(reinterpret_cast<GtkWindow*>(native_->window));
     }
 }
 
 void WebViewWindow::platformSetFullscreen(bool fullscreen) {
+    if (proxied()) {
+        RemoteAccess::call(*this, "platformSetFullscreen", Json::array({fullscreen}));
+        return;
+    }
     if (native_ && native_->window) {
         auto* window = reinterpret_cast<GtkWindow*>(native_->window);
         if (fullscreen) api().window_fullscreen(window);
@@ -1327,6 +1418,10 @@ void WebViewWindow::platformSetFullscreen(bool fullscreen) {
 }
 
 void WebViewWindow::platformToggleMaximize() {
+    if (proxied()) {
+        RemoteAccess::call(*this, "platformToggleMaximize", Json::array());
+        return;
+    }
     if (native_ && native_->window) {
         auto* window = reinterpret_cast<GtkWindow*>(native_->window);
         if (api().window_is_maximized(window)) {
@@ -1339,12 +1434,20 @@ void WebViewWindow::platformToggleMaximize() {
 
 // Sends the delete event the window manager's close would, so onDeleteEvent asks requestClose.
 void WebViewWindow::platformClose() {
+    if (proxied()) {
+        RemoteAccess::call(*this, "platformClose", Json::array());
+        return;
+    }
     if (native_ && native_->window) {
         api().window_close(reinterpret_cast<GtkWindow*>(native_->window));
     }
 }
 
 void WebViewWindow::platformShow(bool visible) {
+    if (proxied()) {
+        RemoteAccess::call(*this, "platformShow", Json::array({visible}));
+        return;
+    }
     if (!native_ || !native_->window) {
         return;
     }
@@ -1355,7 +1458,7 @@ void WebViewWindow::platformShow(bool visible) {
     if (visible) {
         if (!native_->shownOnce) {
             native_->shownOnce = true;
-            onBeforeFirstShow();
+            beforeFirstShow();
         }
         // Moved before the window is shown: a window manager can place a window that's moved after it maps.
         if (native_->hasHiddenPosition) {
@@ -1373,6 +1476,10 @@ void WebViewWindow::platformShow(bool visible) {
 }
 
 void WebViewWindow::platformResize(int width, int height) {
+    if (proxied()) {
+        RemoteAccess::call(*this, "platformResize", Json::array({width, height}));
+        return;
+    }
     if (!native_ || !native_->window) {
         return;
     }
@@ -1388,6 +1495,10 @@ void WebViewWindow::platformResize(int width, int height) {
 }
 
 void WebViewWindow::platformMove(int x, int y) {
+    if (proxied()) {
+        RemoteAccess::call(*this, "platformMove", Json::array({x, y}));
+        return;
+    }
     if (!native_ || !native_->window) {
         return;
     }
@@ -1404,6 +1515,9 @@ int WebViewWindow::platformToIndependent(int pixels) const {
 }
 
 std::optional<ScreenRect> WebViewWindow::platformFrame() const {
+    if (proxied()) {
+        return RemoteAccess::frame(*this);
+    }
     if (!native_ || !native_->window) {
         return std::nullopt;
     }
@@ -1418,6 +1532,9 @@ std::optional<ScreenRect> WebViewWindow::platformFrame() const {
 }
 
 bool WebViewWindow::containsPointer() const {
+    if (proxied()) {
+        return RemoteAccess::containsPointer(*this);
+    }
     if (!native_ || !native_->window) {
         return false;
     }
@@ -1431,24 +1548,40 @@ bool WebViewWindow::containsPointer() const {
 }
 
 void WebViewWindow::platformConfine(bool confined) {
+    if (proxied()) {
+        RemoteAccess::call(*this, "platformConfine", Json::array({confined}));
+        return;
+    }
     if (native_) {
         native_->confined = confined;
     }
 }
 
 void WebViewWindow::platformSetSkipTaskbar() {
+    if (proxied()) {
+        RemoteAccess::call(*this, "platformSetSkipTaskbar", Json::array({options_.skipTaskbar}));
+        return;
+    }
     if (native_ && native_->window) {
         api().window_set_skip_taskbar_hint(reinterpret_cast<GtkWindow*>(native_->window), options_.skipTaskbar);
     }
 }
 
 void WebViewWindow::platformSetTitle(const std::string& title) {
+    if (proxied()) {
+        RemoteAccess::call(*this, "platformSetTitle", Json::array({title}));
+        return;
+    }
     if (native_ && native_->window) {
         api().window_set_title(reinterpret_cast<GtkWindow*>(native_->window), title.c_str());
     }
 }
 
 void WebViewWindow::platformOpenDevTools() {
+    if (proxied()) {
+        RemoteAccess::call(*this, "platformOpenDevTools", Json::array());
+        return;
+    }
     if (native_ && native_->view) {
         // WebKitGTK keeps the inspector off until its developer extras are on.
         api().settings_set_enable_developer_extras(api().web_view_get_settings(native_->view), TRUE);
@@ -1458,18 +1591,26 @@ void WebViewWindow::platformOpenDevTools() {
 
 // WebKitGTK shows the window when its page has loaded, so a ready page has nothing more to do here.
 void WebViewWindow::platformPageReady() {
+    if (proxied()) {
+        RemoteAccess::call(*this, "platformPageReady", Json::array());
+        return;
+    }
     if (!native_) {
         return;
     }
     native_->pageReady = true;
     if (native_->wantsVisible && !native_->shownOnce) {
         native_->shownOnce = true;
-        onBeforeFirstShow();
+        beforeFirstShow();
     }
     showReadyPage(native_.get());
 }
 
 void WebViewWindow::platformRunScript(const std::string& script) {
+    if (proxied()) {
+        RemoteAccess::call(*this, "platformRunScript", Json::array({script}));
+        return;
+    }
     if (native_ && native_->view) {
         api().web_view_run_javascript(native_->view, script.c_str(), nullptr, nullptr, nullptr);
     }
@@ -1479,10 +1620,14 @@ std::optional<RuntimeProblem> missingWindowingRuntime() {
     if (!dlopen("libgtk-3.so.0", RTLD_LAZY | RTLD_LOCAL)) {
         return RuntimeProblem{"GTK 3 isn't installed, so the windows can't open. Install GTK 3 (libgtk-3-0 on Debian and Ubuntu, gtk3 on Fedora and Arch) and start the application again.", ""};
     }
-    if (!dlopen("libwebkit2gtk-4.1.so.0", RTLD_LAZY | RTLD_LOCAL)) {
-        return RuntimeProblem{"WebKitGTK 4.1 isn't installed, so the windows can't open. Install it (libwebkit2gtk-4.1-0 on Debian and Ubuntu, webkit2gtk4.1 on Fedora, webkit2gtk-4.1 on Arch) and start the application again.", ""};
-    }
     try {
+        if (helperProcess) {
+            if (!dlopen("libwebkit2gtk-4.1.so.0", RTLD_LAZY | RTLD_LOCAL)) {
+                return RuntimeProblem{"WebKitGTK 4.1 isn't installed, so the windows can't open. Install it (libwebkit2gtk-4.1-0 on Debian and Ubuntu, webkit2gtk4.1 on Fedora, webkit2gtk-4.1 on Arch) and start the application again.", ""};
+            }
+            // Binds the WebKitGTK functions the windows use, now that the library is known to be there.
+            bindWebKit(mutableApi());
+        }
         preferXWayland();
         useSharedMemoryBuffers();
         if (!api().init_check(nullptr, nullptr)) {
@@ -1504,7 +1649,13 @@ void offerLink(const std::string& message, const std::string&) {
 }
 
 void initializeWindowing() {
-    requireWindowingRuntime();
+    // Only GTK is needed to start, for the tray icon. WebKitGTK is checked when a window first opens (requireWindowingRuntime),
+    // so a program that never opens a window doesn't load it.
+    if (!dlopen("libgtk-3.so.0", RTLD_LAZY | RTLD_LOCAL)) {
+        const std::string message = "GTK 3 isn't installed, so the windows can't open. Install GTK 3 (libgtk-3-0 on Debian and Ubuntu, gtk3 on Fedora and Arch) and start the application again.";
+        showError(message);
+        throw RuntimeMissingError(message);
+    }
     ensureGtk();
 }
 
@@ -1551,6 +1702,7 @@ void unrefPixbuf(GdkPixbuf* picture) {
 
 void setApplicationIcon(const std::string& png) {
     ensureGtk();
+    applicationIconPng = png;
     GdkPixbuf* decoded = decodePng(png);
     if (decoded) {
         if (applicationIcon) {
@@ -1781,4 +1933,640 @@ bool showTrayBalloon(const std::string& title, const std::string& body) {
         }
     }
     return shown;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// The helper process.
+//
+// A web view can run in a helper process. The program starts one when a window opens, and the helper exits once the program has
+// unloaded its last web view and closed the connection, so the engine's memory goes back to the system with it. WebKitGTK can't be
+// unloaded from inside the program: its own injected bundle keeps it loaded.
+//
+// The helper is this same executable, started with DW_WEBVIEW_HELPER set to the number of its end of a socket pair. The constructor
+// below runs the helper before the program's main and never returns. Messages are JSON, one per line. A request is answered by a
+// message with the same id: {"t":"ret"} or {"t":"err"}. Each side waits for its answers while it handles the other side's messages,
+// so one call can happen inside another, such as a close that asks the program while the program asks the helper to hide the window.
+//
+// The program's copy of a window is the window itself: its platform calls are forwarded to the helper, and the helper's copy (the
+// mirror) forwards its events and questions back. The public API doesn't change.
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+extern char** environ;
+
+namespace {
+
+// GLib's GIOCondition bits for input, error and hang-up, which is what a socket reports when its other end closes.
+constexpr int kFdReadable = 1 | 8 | 16;
+
+struct ChannelClosed : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+std::string base64Encode(const std::string& data) {
+    static const char* const kAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    std::size_t i = 0;
+    for (; i + 2 < data.size(); i += 3) {
+        const unsigned int chunk = (static_cast<unsigned char>(data[i]) << 16) | (static_cast<unsigned char>(data[i + 1]) << 8)
+                                   | static_cast<unsigned char>(data[i + 2]);
+        out += kAlphabet[(chunk >> 18) & 63];
+        out += kAlphabet[(chunk >> 12) & 63];
+        out += kAlphabet[(chunk >> 6) & 63];
+        out += kAlphabet[chunk & 63];
+    }
+    if (i < data.size()) {
+        unsigned int chunk = static_cast<unsigned char>(data[i]) << 16;
+        const bool two = i + 1 < data.size();
+        if (two) chunk |= static_cast<unsigned char>(data[i + 1]) << 8;
+        out += kAlphabet[(chunk >> 18) & 63];
+        out += kAlphabet[(chunk >> 12) & 63];
+        out += two ? kAlphabet[(chunk >> 6) & 63] : '=';
+        out += '=';
+    }
+    return out;
+}
+
+std::string base64Decode(const std::string& text) {
+    std::string out;
+    unsigned int buffer = 0;
+    int bits = 0;
+    for (const char c : text) {
+        int value = 0;
+        if (c >= 'A' && c <= 'Z') value = c - 'A';
+        else if (c >= 'a' && c <= 'z') value = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') value = c - '0' + 52;
+        else if (c == '+') value = 62;
+        else if (c == '/') value = 63;
+        else continue;
+        buffer = (buffer << 6) | static_cast<unsigned int>(value);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out += static_cast<char>((buffer >> bits) & 0xFF);
+        }
+    }
+    return out;
+}
+
+// One end of the socket pair. Only the thread that runs the event loop reads from it.
+class Channel {
+public:
+    using Handler = std::function<void(const Json&)>;
+
+    explicit Channel(int fd) : fd_(fd) {}
+    ~Channel() {
+        if (fd_ >= 0) ::close(fd_);
+    }
+    Channel(const Channel&) = delete;
+    Channel& operator=(const Channel&) = delete;
+
+    void send(const Json& message) {
+        const std::string line = message.dump() + "\n";
+        std::size_t sent = 0;
+        while (sent < line.size()) {
+            const ssize_t written = ::send(fd_, line.data() + sent, line.size() - sent, MSG_NOSIGNAL);
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) throw ChannelClosed("The connection to the web window's process is closed.");
+            sent += static_cast<std::size_t>(written);
+        }
+    }
+
+    // Reads what has arrived and handles each message. Returns false once the other side has closed the connection.
+    bool pump(const Handler& incoming) { return readOnce(incoming); }
+
+    // Sends a request and returns its answer. Messages from the other side that arrive meanwhile are handled by incoming.
+    Json request(Json message, const Handler& incoming) {
+        const std::uint64_t id = nextId_++;
+        message["id"] = id;
+        send(message);
+        while (answers_.count(id) == 0) {
+            if (!readOnce(incoming)) throw ChannelClosed("The web window's process stopped.");
+        }
+        Json answer = answers_.at(id);
+        answers_.erase(id);
+        if (answer.value("t", "") == "err") {
+            const std::string text = answer.value("m", std::string("The web window failed."));
+            if (answer.value("missing", false)) throw RuntimeMissingError(text);
+            throw std::runtime_error(text);
+        }
+        return answer.contains("v") ? answer["v"] : Json(nullptr);
+    }
+
+    void answer(std::uint64_t id, const Json& value) { send(Json{{"t", "ret"}, {"id", id}, {"v", value}}); }
+    void fail(std::uint64_t id, const std::string& text) { send(Json{{"t", "err"}, {"id", id}, {"m", text}}); }
+
+private:
+    bool readOnce(const Handler& incoming) {
+        char chunk[4096];
+        ssize_t received = 0;
+        do {
+            received = ::recv(fd_, chunk, sizeof chunk, 0);
+        } while (received < 0 && errno == EINTR);
+        if (received <= 0) return false;
+        buffer_.append(chunk, static_cast<std::size_t>(received));
+        for (std::size_t end = buffer_.find('\n'); end != std::string::npos; end = buffer_.find('\n')) {
+            const std::string line = buffer_.substr(0, end);
+            buffer_.erase(0, end + 1);
+            const Json message = Json::parse(line, nullptr, false);
+            if (message.is_discarded()) continue;
+            const std::string type = message.value("t", std::string());
+            if (type == "ret" || type == "err") {
+                answers_[message.value("id", std::uint64_t(0))] = message;
+            } else if (incoming) {
+                incoming(message);
+            }
+        }
+        return true;
+    }
+
+    int fd_ = -1;
+    std::string buffer_;
+    std::uint64_t nextId_ = 1;
+    std::map<std::uint64_t, Json> answers_;
+};
+
+// The program's side: the helper it started, and the windows whose web views are in it.
+struct HostProcess {
+    pid_t pid = -1;
+    std::shared_ptr<Channel> channel;
+    guint watch = 0;
+    std::map<std::uint64_t, WebViewWindow*> windows;
+    std::uint64_t nextWindow = 1;
+};
+
+std::unique_ptr<HostProcess> host;
+// The helper's side: its connection, and the mirrors it holds.
+Channel* helperChannel = nullptr;
+// The helper runs from a constructor, which can run before this file's static objects are constructed, so its map is built on first use.
+std::map<std::uint64_t, WebViewWindow*>& helperWindows() {
+    static std::map<std::uint64_t, WebViewWindow*> windows;
+    return windows;
+}
+
+Json rectJson(const ScreenRect& rect) {
+    return Json{{"x", rect.x}, {"y", rect.y}, {"w", rect.width}, {"h", rect.height}};
+}
+
+std::optional<ScreenRect> rectFromJson(const Json& json) {
+    if (!json.is_object()) return std::nullopt;
+    return ScreenRect{json.value("x", 0), json.value("y", 0), json.value("w", 0), json.value("h", 0)};
+}
+
+Json optionsJson(const WindowOptions& o) {
+    Json json = {
+        {"title", o.title}, {"width", o.width}, {"height", o.height}, {"minWidth", o.minWidth}, {"minHeight", o.minHeight},
+        {"titleBar", o.titleBar}, {"resizable", o.resizable}, {"resizeEdges", o.resizeEdges}, {"skipTaskbar", o.skipTaskbar},
+        {"alwaysOnTop", o.alwaysOnTop}, {"visible", o.visible}, {"autosize", o.autosize},
+        {"confinedToWorkArea", o.confinedToWorkArea}, {"centered", o.centered}, {"cooldownMs", o.cooldown.count()},
+        {"keepBelow", o.keepBelow}, {"sticky", o.sticky}, {"utility", o.utility}, {"transparent", o.transparent},
+        {"clickThrough", o.clickThrough}, {"webCacheFolder", o.webCacheFolder.string()}, {"webCacheLimit", o.webCacheLimit},
+        {"webViewDataFolder", o.webViewDataFolder.string()}, {"startupTimeoutS", o.startupTimeout.count()},
+    };
+    if (o.hardwareAcceleration) {
+        json["hardwareAcceleration"] = static_cast<int>(*o.hardwareAcceleration);
+    }
+#ifdef _DEBUG
+    json["debugPort"] = o.debugPort;
+#endif  // _DEBUG
+    return json;
+}
+
+WindowOptions optionsFrom(const Json& json) {
+    WindowOptions o;
+    o.title = json.value("title", std::string());
+    o.width = json.value("width", o.width);
+    o.height = json.value("height", o.height);
+    o.minWidth = json.value("minWidth", o.minWidth);
+    o.minHeight = json.value("minHeight", o.minHeight);
+    o.titleBar = json.value("titleBar", o.titleBar);
+    o.resizable = json.value("resizable", o.resizable);
+    o.resizeEdges = json.value("resizeEdges", o.resizeEdges);
+    o.skipTaskbar = json.value("skipTaskbar", o.skipTaskbar);
+    o.alwaysOnTop = json.value("alwaysOnTop", o.alwaysOnTop);
+    o.visible = json.value("visible", o.visible);
+    o.autosize = json.value("autosize", o.autosize);
+    o.confinedToWorkArea = json.value("confinedToWorkArea", o.confinedToWorkArea);
+    o.centered = json.value("centered", o.centered);
+    o.cooldown = std::chrono::milliseconds(json.value("cooldownMs", std::int64_t(0)));
+    o.keepBelow = json.value("keepBelow", o.keepBelow);
+    o.sticky = json.value("sticky", o.sticky);
+    o.utility = json.value("utility", o.utility);
+    o.transparent = json.value("transparent", o.transparent);
+    o.clickThrough = json.value("clickThrough", o.clickThrough);
+    o.webCacheFolder = json.value("webCacheFolder", std::string());
+    o.webCacheLimit = json.value("webCacheLimit", std::uintmax_t(0));
+    o.webViewDataFolder = json.value("webViewDataFolder", std::string());
+    o.startupTimeout = std::chrono::seconds(json.value("startupTimeoutS", std::int64_t(10)));
+    if (json.contains("hardwareAcceleration")) {
+        o.hardwareAcceleration = static_cast<HardwareAcceleration>(json["hardwareAcceleration"].get<int>());
+    }
+#ifdef _DEBUG
+    o.debugPort = json.value("debugPort", std::uint16_t(0));
+#endif  // _DEBUG
+    return o;
+}
+
+// The window in the program that a message from the helper is about.
+WebViewWindow* windowFor(const Json& message) {
+    if (!host) return nullptr;
+    const auto found = host->windows.find(message.value("win", std::uint64_t(0)));
+    return found == host->windows.end() ? nullptr : found->second;
+}
+
+// Answers a question from the helper. The helper waits for the answer, and so does the call that is waiting on it.
+void answerQuestion(const Json& message) {
+    const std::uint64_t id = message.value("id", std::uint64_t(0));
+    const std::string question = message.value("q", std::string());
+    const Json args = message.value("args", Json::array());
+    try {
+        Json value = nullptr;
+        if (question == "download") {
+            const auto path = chooseDownloadPath(args.at(0).get<std::string>());
+            if (path) value = path->string();
+        } else if (WebViewWindow* window = windowFor(message)) {
+            if (question == "close") {
+                value = window->requestClose();
+            } else if (question == "permission") {
+                const auto decided = window->decidePermission(static_cast<PagePermission>(args.at(0).get<int>()),
+                                                              args.at(1).get<std::string>());
+                if (decided) value = *decided;
+            } else if (question == "beforeFirstShow") {
+                RemoteAccess::answerFirstShow(*window);
+            }
+        }
+        host->channel->answer(id, value);
+    } catch (const std::exception& error) {
+        host->channel->fail(id, error.what());
+    }
+}
+
+// A message from the helper, on the program's side.
+void handleFromHelper(const Json& message) {
+    const std::string type = message.value("t", std::string());
+    if (type == "ask") {
+        answerQuestion(message);
+        return;
+    }
+    if (type != "ev") return;
+    WebViewWindow* window = windowFor(message);
+    if (!window) return;
+    const std::string event = message.value("ev", std::string());
+    const std::string data = message.value("m", std::string());
+    if (event == "loaded") {
+        window->notifyPageLoaded();
+    } else if (event == "focusLost") {
+        window->notifyFocusLost();
+    } else if (event == "closed") {
+        window->notifyClosed();
+    } else if (event == "frameChanged") {
+        window->notifyFrameChanged();
+    } else if (event == "failed") {
+        window->notifyWebViewFailed(data);
+    } else if (event == "message") {
+        window->receive(data);
+    }
+}
+
+void reapHelper(pid_t pid) {
+    if (pid <= 0) return;
+    // The helper exits as soon as its connection closes. It's killed if it hasn't gone within a second.
+    for (int waited = 0; waited < 100; ++waited) {
+        if (waitpid(pid, nullptr, WNOHANG) == pid) return;
+        usleep(10000);
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, nullptr, 0);
+}
+
+// The helper went away without the program closing it: each of its windows fails, as a web view that stopped does.
+void helperLost() {
+    if (!host) return;
+    std::unique_ptr<HostProcess> lost = std::move(host);
+    lost->channel.reset();
+    reapHelper(lost->pid);
+    for (auto& [id, window] : lost->windows) {
+        RemoteAccess::detach(*window);
+        window->notifyWebViewFailed("The web window's process stopped unexpectedly.");
+    }
+}
+
+// The helper is no longer needed: its last web view has been unloaded.
+void closeHelperIfUnused() {
+    if (!host || !host->windows.empty()) return;
+    std::unique_ptr<HostProcess> finished = std::move(host);
+    if (finished->watch != 0) {
+        api().source_remove(finished->watch);
+    }
+    finished->channel.reset();
+    reapHelper(finished->pid);
+}
+
+gboolean onHostReadable(gint, int, gpointer) {
+    if (!host) return FALSE;
+    HostProcess* self = host.get();
+    // A handler can close the helper, and with it the channel, so the pump keeps its own reference to the channel.
+    const std::shared_ptr<Channel> channel = self->channel;
+    bool open = true;
+    try {
+        open = channel->pump(handleFromHelper);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "daily-wallpaper: %s\n", error.what());
+        open = false;
+    }
+    if (!host || host.get() != self) {
+        return FALSE;  // the helper was closed by something the handler did
+    }
+    if (!open) {
+        host->watch = 0;
+        helperLost();
+        return FALSE;
+    }
+    return TRUE;
+}
+
+void startHelper() {
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) != 0) {
+        throw std::runtime_error("Couldn't start the web window's process.");
+    }
+    char self[PATH_MAX];
+    const ssize_t length = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (length <= 0) {
+        close(fds[0]);
+        close(fds[1]);
+        throw std::runtime_error("Couldn't find the program to start the web window's process.");
+    }
+    self[length] = '\0';
+
+    std::vector<std::string> environment;
+    for (char** entry = environ; *entry; ++entry) {
+        if (std::strncmp(*entry, "DW_WEBVIEW_HELPER=", 18) != 0) environment.emplace_back(*entry);
+    }
+    environment.emplace_back("DW_WEBVIEW_HELPER=3");
+    std::vector<char*> envp;
+    for (auto& entry : environment) envp.push_back(entry.data());
+    envp.push_back(nullptr);
+    char* argv[] = {self, nullptr};
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, fds[1], 3);
+    pid_t pid = 0;
+    const int status = posix_spawn(&pid, self, &actions, nullptr, argv, envp.data());
+    posix_spawn_file_actions_destroy(&actions);
+    close(fds[1]);
+    if (status != 0) {
+        close(fds[0]);
+        throw std::runtime_error("Couldn't start the web window's process.");
+    }
+
+    host = std::make_unique<HostProcess>();
+    host->pid = pid;
+    host->channel = std::make_shared<Channel>(fds[0]);
+    host->watch = api().unix_fd_add(fds[0], kFdReadable, onHostReadable, nullptr);
+    host->channel->send(Json{{"t", "init"}, {"name", applicationName()}, {"icon", base64Encode(applicationIconPng)}});
+}
+
+void handleFromProgram(const Json& message);
+
+// Runs a request from the program on this side: opens a mirror, or runs a call on one, or unloads it.
+void handleFromProgram(const Json& message) {
+    const std::string type = message.value("t", std::string());
+    if (type == "init") {
+        setApplicationName(message.value("name", std::string()));
+        const std::string icon = base64Decode(message.value("icon", std::string()));
+        if (!icon.empty()) {
+            setApplicationIcon(icon);
+        }
+        return;
+    }
+    if (type != "open" && type != "call" && type != "unload") return;
+    const std::uint64_t id = message.value("id", std::uint64_t(0));
+    const std::uint64_t window = message.value("win", std::uint64_t(0));
+    try {
+        Json value = nullptr;
+        if (type == "open") {
+            // The helper is the one that loads WebKitGTK, so the check that the windows can open happens here.
+            requireWindowingRuntime();
+            helperWindows()[window] = RemoteAccess::openMirror(message, window);
+        } else if (type == "call") {
+            const auto found = helperWindows().find(window);
+            if (found == helperWindows().end()) throw std::runtime_error("That window isn't open in the web window's process.");
+            value = RemoteAccess::invoke(*found->second, message.value("fn", std::string()), message.value("args", Json::array()));
+        } else {
+            const auto found = helperWindows().find(window);
+            if (found != helperWindows().end()) {
+                WebViewWindow* mirror = found->second;
+                helperWindows().erase(found);
+                RemoteAccess::unloadMirror(*mirror);
+            }
+        }
+        helperChannel->answer(id, value);
+    } catch (const RuntimeMissingError& error) {
+        helperChannel->send(Json{{"t", "err"}, {"id", id}, {"m", error.what()}, {"missing", true}});
+    } catch (const std::exception& error) {
+        helperChannel->fail(id, error.what());
+    }
+}
+
+gboolean onHelperReadable(gint, int, gpointer) {
+    bool open = true;
+    try {
+        open = helperChannel->pump(handleFromProgram);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "daily-wallpaper: %s\n", error.what());
+        open = false;
+    }
+    if (!open) {
+        stopEventLoop();
+        return FALSE;
+    }
+    return TRUE;
+}
+
+}  // namespace
+
+// The helper's copy of a window sends its events to the program, and asks it the questions that need an answer.
+void WebViewWindow::sendToHost(const Json& message) {
+    if (!helperChannel) return;
+    try {
+        helperChannel->send(message);
+    } catch (const ChannelClosed&) {
+        stopEventLoop();
+    }
+}
+
+Json WebViewWindow::askHost(const Json& message) {
+    if (!helperChannel) return Json(nullptr);
+    try {
+        return helperChannel->request(message, handleFromProgram);
+    } catch (const ChannelClosed&) {
+        stopEventLoop();
+        return Json(nullptr);
+    }
+}
+
+Json RemoteAccess::call(const WebViewWindow& window, const char* function, const Json& args) {
+    if (!host) return Json(nullptr);
+    try {
+        return host->channel->request(Json{{"t", "call"}, {"win", window.remoteId_}, {"fn", function}, {"args", args}}, handleFromHelper);
+    } catch (const ChannelClosed&) {
+        helperLost();
+        return Json(nullptr);
+    }
+}
+
+std::optional<ScreenRect> RemoteAccess::frame(const WebViewWindow& window) {
+    return rectFromJson(call(window, "platformFrame", Json::array()));
+}
+
+bool RemoteAccess::containsPointer(const WebViewWindow& window) {
+    const Json answer = call(window, "containsPointer", Json::array());
+    return answer.is_boolean() && answer.get<bool>();
+}
+
+void RemoteAccess::open(WebViewWindow& window) {
+    if (!host) {
+        startHelper();
+    }
+    const std::uint64_t id = host->nextWindow++;
+    window.remoteId_ = id;
+    host->windows[id] = &window;
+    const Json message{{"t", "open"}, {"win", id}, {"opts", optionsJson(window.options_)}, {"html", window.html()},
+                       {"devUrl", window.devUrl()}, {"title", window.title()}, {"reloaded", window.pageReloadedMessage()}};
+    try {
+        host->channel->request(message, handleFromHelper);
+    } catch (const std::exception&) {
+        host->windows.erase(id);
+        window.remoteId_ = 0;
+        closeHelperIfUnused();
+        throw;
+    }
+}
+
+void RemoteAccess::unload(WebViewWindow& window) {
+    const std::uint64_t id = window.remoteId_;
+    window.remoteId_ = 0;
+    if (!host) return;
+    host->windows.erase(id);
+    try {
+        host->channel->request(Json{{"t", "unload"}, {"win", id}}, handleFromHelper);
+    } catch (const ChannelClosed&) {
+        helperLost();
+    }
+    closeHelperIfUnused();
+}
+
+Json RemoteAccess::invoke(WebViewWindow& window, const std::string& function, const Json& args) {
+    if (function == "platformPresent") {
+        window.platformPresent();
+    } else if (function == "platformShow") {
+        window.platformShow(args.at(0).get<bool>());
+    } else if (function == "platformResize") {
+        window.platformResize(args.at(0).get<int>(), args.at(1).get<int>());
+    } else if (function == "platformMove") {
+        window.platformMove(args.at(0).get<int>(), args.at(1).get<int>());
+    } else if (function == "platformConfine") {
+        window.platformConfine(args.at(0).get<bool>());
+    } else if (function == "platformSetSkipTaskbar") {
+        // The program's options are the ones that count, so the mirror takes the value the program sends.
+        window.options_.skipTaskbar = args.at(0).get<bool>();
+        window.platformSetSkipTaskbar();
+    } else if (function == "platformSetTitle") {
+        window.platformSetTitle(args.at(0).get<std::string>());
+    } else if (function == "platformOpenDevTools") {
+        window.platformOpenDevTools();
+    } else if (function == "platformPageReady") {
+        window.platformPageReady();
+    } else if (function == "platformRunScript") {
+        window.platformRunScript(args.at(0).get<std::string>());
+    } else if (function == "platformBeginMove") {
+        window.platformBeginMove();
+    } else if (function == "platformBeginResize") {
+        window.platformBeginResize(static_cast<ResizeEdge>(args.at(0).get<int>()));
+    } else if (function == "platformSetInputRegion") {
+        std::vector<ScreenRect> rects;
+        for (const Json& rect : args.at(0)) {
+            if (auto parsed = rectFromJson(Json{{"x", rect["x"]}, {"y", rect["y"]}, {"w", rect["w"]}, {"h", rect["h"]}})) {
+                rects.push_back(*parsed);
+            }
+        }
+        window.platformSetInputRegion(rects);
+    } else if (function == "platformMinimize") {
+        window.platformMinimize();
+    } else if (function == "platformToggleMaximize") {
+        window.platformToggleMaximize();
+    } else if (function == "platformSetFullscreen") {
+        window.platformSetFullscreen(args.at(0).get<bool>());
+    } else if (function == "platformClose") {
+        window.platformClose();
+    } else if (function == "platformFrame") {
+        const auto frame = window.platformFrame();
+        return frame ? rectJson(*frame) : Json(nullptr);
+    } else if (function == "containsPointer") {
+        return window.containsPointer();
+    } else {
+        throw std::runtime_error("Unknown web window call: " + function);
+    }
+    return nullptr;
+}
+
+WebViewWindow* RemoteAccess::openMirror(const Json& message, std::uint64_t window) {
+    auto mirror = std::make_unique<WebViewWindow>(optionsFrom(message.value("opts", Json::object())));
+    mirror->remoteId_ = window;
+    mirror->mirror_ = true;
+    mirror->mirrorHtml_ = message.value("html", std::string());
+    mirror->mirrorDevUrl_ = message.value("devUrl", std::string());
+    mirror->mirrorTitle_ = message.value("title", std::string());
+    mirror->mirrorReloaded_ = message.value("reloaded", std::string());
+    mirror->platformOpen();
+    return mirror.release();
+}
+
+void RemoteAccess::unloadMirror(WebViewWindow& mirror) {
+    mirror.platformUnload();
+    delete &mirror;
+}
+
+std::optional<std::filesystem::path> RemoteAccess::askDownload(const std::string& suggestedName) {
+    if (!helperChannel) {
+        return chooseDownloadPath(suggestedName);
+    }
+    try {
+        const Json answer = helperChannel->request(Json{{"t", "ask"}, {"q", "download"}, {"args", Json::array({suggestedName})}},
+                                                   handleFromProgram);
+        if (answer.is_string()) return std::filesystem::path(answer.get<std::string>());
+    } catch (const ChannelClosed&) {
+        stopEventLoop();
+    }
+    return std::nullopt;
+}
+
+namespace {
+
+// Runs the helper, and never returns. The program's main never runs in the helper.
+[[noreturn]] void runHelper(int fd) {
+    unsetenv("DW_WEBVIEW_HELPER");
+    static Channel channel(fd);
+    helperChannel = &channel;
+    helperProcess = true;
+    try {
+        initializeWindowing();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "daily-wallpaper: %s\n", error.what());
+        _exit(1);
+    }
+    api().unix_fd_add(fd, kFdReadable, onHelperReadable, nullptr);
+    runEventLoop();
+    _exit(0);
+}
+
+}  // namespace
+
+// Runs before the program's main when the program is the helper, so the helper never runs the program's own code.
+__attribute__((constructor)) static void startHelperIfRequested() {
+    const char* fd = std::getenv("DW_WEBVIEW_HELPER");
+    if (fd && *fd) {
+        runHelper(std::atoi(fd));
+    }
 }

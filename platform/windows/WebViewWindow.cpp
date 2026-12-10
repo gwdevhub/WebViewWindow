@@ -1571,3 +1571,12 @@ std::optional<ScreenRect> workAreaAt(const ScreenRect& rect) {
     const RECT& area = info.rcWork;
     return ScreenRect{area.left, area.top, area.right - area.left, area.bottom - area.top};
 }
+
+// Only Linux runs a web view in a helper process, so a mirror (and so a call here) doesn't happen on Windows.
+void WebViewWindow::sendToHost(const Json&) {
+    throw std::logic_error("A web view runs in this process on Windows, so there is no helper to send to.");
+}
+
+Json WebViewWindow::askHost(const Json&) {
+    throw std::logic_error("A web view runs in this process on Windows, so there is no helper to ask.");
+}

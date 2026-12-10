@@ -52,8 +52,9 @@ struct WindowOptions {
     // Whether the window opens in the middle of its work area. When it doesn't, Windows chooses where it opens, as it does for any new
     // window. Only Windows honours this; Linux always centres the window.
     bool centered = true;
-    // How long a hidden window keeps its web view before the web view is freed. A show or present before then keeps it.
-    std::chrono::milliseconds cooldown = std::chrono::minutes(2);
+    // How long a hidden window keeps its web view before the web view is freed. A show or present before then keeps it. Zero frees
+    // it as soon as the window is hidden, since a window that's been closed rarely needs to stay in memory.
+    std::chrono::milliseconds cooldown = std::chrono::milliseconds(0);
     // Kept under other windows, so the window reads as part of the desktop.
     bool keepBelow = false;
     // Shown on every virtual desktop. Windows has none, so there it does nothing.
@@ -165,11 +166,13 @@ public:
     MessageHandler& handler() { return handler_; }
 
     // The page to show: the inline HTML, or the URL when devUrl is set.
-    virtual std::string html() const { return {}; }
-    virtual std::string devUrl() const { return {}; }
-    virtual std::string title() const { return options_.title; }
+    virtual std::string html() const { return mirror_ ? mirrorHtml_ : std::string(); }
+    virtual std::string devUrl() const { return mirror_ ? mirrorDevUrl_ : std::string(); }
+    virtual std::string title() const { return mirror_ ? mirrorTitle_ : options_.title; }
     // The message shown when the page's process died and the page was loaded again.
-    virtual std::string pageReloadedMessage() const { return "The page stopped unexpectedly, so it has been loaded again."; }
+    virtual std::string pageReloadedMessage() const {
+        return mirror_ ? mirrorReloaded_ : std::string("The page stopped unexpectedly, so it has been loaded again.");
+    }
 
     // Called by the platform when the page posts a message, when the user asks to close the window, and after it closes.
     void receive(const std::string& text);
@@ -265,6 +268,29 @@ private:
     std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
     MessageHandler handler_;
     std::unique_ptr<NativeWindow, NativeWindowDeleter> native_;
+
+    // Helper process (Linux). The web view can run in a helper process, which the program starts when a window opens and which exits
+    // when its last web view is unloaded. The window in the program keeps its state here, forwards its platform calls to the helper,
+    // and receives the helper's events. The helper's copy of the window is the mirror: it has mirror_ set and forwards what it would
+    // tell the program back instead of calling the program's hooks. See platform/linux/WebViewWindow.cpp.
+    friend struct RemoteAccess;
+    std::uint64_t remoteId_ = 0;
+    bool mirror_ = false;
+    std::string mirrorHtml_;
+    std::string mirrorDevUrl_;
+    std::string mirrorTitle_;
+    std::string mirrorReloaded_;
+    // Whether the platform calls go to the helper, which is the case for the program's copy of a window that's open in a helper.
+    bool proxied() const { return remoteId_ != 0 && !mirror_; }
+    // Sends an event to the program, from a mirror.
+    void mirrorEvent(const char* event, const std::string& data = {});
+    // Asks the program a question and waits for its answer, from a mirror. Returns null when the helper has no program to ask.
+    Json mirrorAsk(const char* question, const Json& args);
+    // Calls onBeforeFirstShow here, or asks the program to call it when this is a mirror.
+    void beforeFirstShow();
+    // The transport to the program, used by a mirror. Linux only: on other platforms these are never called.
+    void sendToHost(const Json& message);
+    Json askHost(const Json& message);
 };
 
 // Thrown when a runtime the windows need is missing. The user has already been shown why in a dialog, so the caller only stops.

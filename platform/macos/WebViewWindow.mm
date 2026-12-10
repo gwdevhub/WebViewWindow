@@ -1075,3 +1075,12 @@ std::optional<std::pair<int, int>> cursorPosition() {
     const NSPoint point = [NSEvent mouseLocation];
     return std::make_pair(static_cast<int>(std::round(point.x)), static_cast<int>(std::round(primaryScreenHeight() - point.y)));
 }
+
+// Only Linux runs a web view in a helper process, so a mirror (and so a call here) doesn't happen on macOS.
+void WebViewWindow::sendToHost(const Json&) {
+    throw std::logic_error("A web view runs in this process on macOS, so there is no helper to send to.");
+}
+
+Json WebViewWindow::askHost(const Json&) {
+    throw std::logic_error("A web view runs in this process on macOS, so there is no helper to ask.");
+}
