@@ -1630,6 +1630,13 @@ void removeTrayIcon() {
     if (trayState->menu) {
         api().widget_destroy(trayState->menu);
     }
+    // The status icon is a GObject that showTrayIcon created with a reference of its own. Hiding it doesn't free it, so it's
+    // released here, or every show after a hide would leave one behind.
+    if (trayState->icon) {
+        if (void* library = dlopen("libgtk-3.so.0", RTLD_LAZY | RTLD_LOCAL)) {
+            reinterpret_cast<void (*)(gpointer)>(dlsym(library, "g_object_unref"))(trayState->icon);
+        }
+    }
     trayState.reset();
 }
 
