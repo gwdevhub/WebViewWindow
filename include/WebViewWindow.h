@@ -343,6 +343,18 @@ void setDownloadChooser(DownloadChooser chooser);
 // The path the chooser picks for a download, or nothing when there's no chooser or it keeps the default. The platforms call it.
 std::optional<std::filesystem::path> chooseDownloadPath(const std::string& suggestedName);
 
+// Shared libraries that run inside the web views' processes. The platform loads each shared library in the folder into every web
+// process it starts, and passes userData to its webkit_web_extension_initialize_with_user_data entry point as a string. Linux only:
+// WebKitGTK is the one platform with web process extensions, so Windows and macOS ignore the setting. Set it once, before a window
+// opens. An empty folder clears it. The folder is read-only to the web process, so it must hold the libraries, not the data.
+struct WebProcessExtensions {
+    std::filesystem::path directory;
+    std::string userData;
+};
+void setWebProcessExtensions(WebProcessExtensions extensions);
+// The extensions the platforms load, or nothing when none are set. The platforms call it.
+const std::optional<WebProcessExtensions>& webProcessExtensions();
+
 // An entry in the system tray icon's menu. Its action runs on the event loop's thread.
 struct TrayMenuItem {
     std::string label;

@@ -315,6 +315,11 @@ struct GtkApi {
     gboolean (*g_type_check_instance_is_a)(gpointer, gsize) = nullptr;
     // Memory limits. Optional: an older WebKitGTK without them still runs, with its defaults. The cache model takes a WebKitCacheModel value.
     void (*web_context_set_cache_model)(WebKitWebContext*, int) = nullptr;
+    // Web process extensions (see setWebProcessExtensions). Optional: an older WebKitGTK without them runs with none.
+    void (*web_context_set_web_extensions_directory)(WebKitWebContext*, const char*) = nullptr;
+    void (*web_context_set_web_extensions_initialization_user_data)(WebKitWebContext*, GVariant*) = nullptr;
+    GVariant* (*variant_new_string)(const char*) = nullptr;
+    GVariant* (*variant_ref_sink)(GVariant*) = nullptr;
     void* (*memory_pressure_settings_new)() = nullptr;
     void (*memory_pressure_settings_free)(void*) = nullptr;
     void (*memory_pressure_settings_set_memory_limit)(void*, guint) = nullptr;
@@ -427,6 +432,8 @@ GtkApi loadApi() {
 #endif  // _DEBUG
     bind(api.g_signal_connect_data, library, "g_signal_connect_data");
     bind(api.g_free, library, "g_free");
+    bindOptional(api.variant_new_string, library, "g_variant_new_string");
+    bindOptional(api.variant_ref_sink, library, "g_variant_ref_sink");
     bind(api.status_icon_new_from_pixbuf, library, "gtk_status_icon_new_from_pixbuf");
     bind(api.status_icon_set_tooltip_text, library, "gtk_status_icon_set_tooltip_text");
     bind(api.status_icon_set_from_pixbuf, library, "gtk_status_icon_set_from_pixbuf");
@@ -496,6 +503,9 @@ void bindWebKit(GtkApi& api) {
         bind(api.download_set_destination, library, "webkit_download_set_destination");
         bind(api.security_origin_new_for_uri, library, "webkit_security_origin_new_for_uri");
         bindOptional(api.web_context_set_cache_model, library, "webkit_web_context_set_cache_model");
+        bindOptional(api.web_context_set_web_extensions_directory, library, "webkit_web_context_set_web_extensions_directory");
+        bindOptional(api.web_context_set_web_extensions_initialization_user_data, library,
+                     "webkit_web_context_set_web_extensions_initialization_user_data");
         bindOptional(api.memory_pressure_settings_new, library, "webkit_memory_pressure_settings_new");
         bindOptional(api.memory_pressure_settings_free, library, "webkit_memory_pressure_settings_free");
         bindOptional(api.memory_pressure_settings_set_memory_limit, library, "webkit_memory_pressure_settings_set_memory_limit");
@@ -531,6 +541,20 @@ void limitNetworkMemory(const GtkApi& gtk) {
     gtk.memory_pressure_settings_free(settings);
 }
 
+// Gives a context the web process extensions the program set (setWebProcessExtensions), once per context and before its first web
+// process starts. WebKit keeps the user data pointer without a reference, so the variant is sunk and kept for the life of the program.
+void applyWebProcessExtensions(const GtkApi& gtk, WebKitWebContext* context) {
+    const auto& extensions = webProcessExtensions();
+    if (!extensions || !context || !gtk.web_context_set_web_extensions_directory) return;
+    static std::set<WebKitWebContext*> applied;
+    if (!applied.insert(context).second) return;
+    gtk.web_context_set_web_extensions_directory(context, extensions->directory.string().c_str());
+    if (gtk.web_context_set_web_extensions_initialization_user_data && gtk.variant_new_string && gtk.variant_ref_sink) {
+        static GVariant* userData = gtk.variant_ref_sink(gtk.variant_new_string(extensions->userData.c_str()));
+        gtk.web_context_set_web_extensions_initialization_user_data(context, userData);
+    }
+}
+
 WebKitWebContext* cacheContext(const GtkApi& gtk, const std::filesystem::path& folder, std::uintmax_t limit) {
     static WebKitWebContext* context = nullptr;
     if (context) return context;
@@ -542,6 +566,7 @@ WebKitWebContext* cacheContext(const GtkApi& gtk, const std::filesystem::path& f
                                             ? gtk.website_data_manager_new("base-data-directory", dataFolder, "base-cache-directory", folder.c_str(), nullptr)
                                             : gtk.website_data_manager_new("base-cache-directory", folder.c_str(), nullptr);
     context = gtk.web_context_new_with_website_data_manager(manager);
+    applyWebProcessExtensions(gtk, context);
     if (gtk.web_context_set_cache_model) gtk.web_context_set_cache_model(context, kCacheModelDocumentBrowser);
     return context;
 }
@@ -824,6 +849,7 @@ WebKitWebContext* contextForDataFolder(const std::filesystem::path& folder) {
     WebKitWebsiteDataManager* manager =
         api().website_data_manager_new("base-data-directory", data.c_str(), "base-cache-directory", cache.c_str(), nullptr);
     WebKitWebContext* context = api().web_context_new_with_website_data_manager(manager);
+    applyWebProcessExtensions(api(), context);
     contexts[key] = context;
     return context;
 }
@@ -927,6 +953,7 @@ void WebViewWindow::platformOpen() {
                                                                       cacheContext(gtk, options_.webCacheFolder, options_.webCacheLimit),
                                                                       "user-content-manager", native.manager, nullptr));
     } else {
+        applyWebProcessExtensions(gtk, gtk.web_context_get_default());
         native.view = reinterpret_cast<WebKitWebView*>(gtk.web_view_new_with_user_content_manager(native.manager));
     }
     if (options_.hardwareAcceleration) {
@@ -2324,7 +2351,11 @@ void startHelper() {
     host->pid = pid;
     host->channel = std::make_shared<Channel>(fds[0]);
     host->watch = api().unix_fd_add(fds[0], kFdReadable, onHostReadable, nullptr);
-    host->channel->send(Json{{"t", "init"}, {"name", applicationName()}, {"icon", base64Encode(applicationIconPng)}});
+    Json init{{"t", "init"}, {"name", applicationName()}, {"icon", base64Encode(applicationIconPng)}};
+    if (const auto& extensions = webProcessExtensions()) {
+        init["extensions"] = Json{{"directory", extensions->directory.string()}, {"userData", extensions->userData}};
+    }
+    host->channel->send(init);
 }
 
 void handleFromProgram(const Json& message);
@@ -2337,6 +2368,11 @@ void handleFromProgram(const Json& message) {
         const std::string icon = base64Decode(message.value("icon", std::string()));
         if (!icon.empty()) {
             setApplicationIcon(icon);
+        }
+        if (message.contains("extensions")) {
+            const Json& extensions = message["extensions"];
+            setWebProcessExtensions(WebProcessExtensions{extensions.value("directory", std::string()),
+                                                         extensions.value("userData", std::string())});
         }
         return;
     }

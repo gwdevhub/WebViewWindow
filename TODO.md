@@ -18,6 +18,7 @@ declared with no effect on that platform, or has no definition there.
 | --- | --- | --- | --- | --- |
 | `showTrayBalloon` | done | done (libnotify, opened on first use) | **missing**: not defined | Linux tested: the notification reached the session bus with its title and body. macOS needs `NSUserNotification` or `UNUserNotificationCenter`, or the declaration should move under `#ifdef _WIN32`. |
 | `executableFolder` | done | done (`/proc/self/exe`) | **missing**: not defined | Linux tested with a test program. macOS needs `NSBundle`/`_NSGetExecutablePath`. |
+| `setWebProcessExtensions` | by design: ignored (WebView2 has no extension loading) | done (WebKitGTK; applied to each context and passed to the helper; `tests/linux_web_extension_test.sh`) | by design: ignored (WKWebView has no extension loading) | Linux only by design. The shared setter and getter live in `src/WebViewWindow.cpp`. |
 
 ## Options that are read on one platform only
 

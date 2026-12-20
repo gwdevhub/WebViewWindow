@@ -503,6 +503,27 @@ std::optional<std::filesystem::path> chooseDownloadPath(const std::string& sugge
     return chooser(suggestedName);
 }
 
+namespace {
+
+std::optional<WebProcessExtensions>& webProcessExtensionsStorage() {
+    static std::optional<WebProcessExtensions> extensions;
+    return extensions;
+}
+
+}  // namespace
+
+void setWebProcessExtensions(WebProcessExtensions extensions) {
+    if (extensions.directory.empty()) {
+        webProcessExtensionsStorage().reset();
+        return;
+    }
+    webProcessExtensionsStorage() = std::move(extensions);
+}
+
+const std::optional<WebProcessExtensions>& webProcessExtensions() {
+    return webProcessExtensionsStorage();
+}
+
 std::optional<bool> WebViewWindow::decidePermission(PagePermission permission, const std::string& pageUrl) {
     if (mirror_) {
         const Json answer = mirrorAsk("permission", Json::array({static_cast<int>(permission), pageUrl}));

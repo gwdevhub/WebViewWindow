@@ -29,6 +29,7 @@
 //   --cooldown-ms N           how long a hidden window keeps its web view
 //   --allow-permissions       the host allows the microphone, camera and notification requests (otherwise the platform's default)
 //   --url <address>           a page to show instead of the built-in one. A page at --url must report ready itself.
+//   --web-extension <folder> <user-data>  loads the web process extensions in the folder (Linux), with the user data string
 //   --data-folder <path>      the folder WebView2 keeps its profile in
 //   --download-folder <path>  where downloads are saved
 //   --icon <png file>         the application icon, which the tray icon needs
@@ -72,6 +73,8 @@ struct Settings {
     std::chrono::milliseconds cooldown = std::chrono::minutes(2);
     bool allowPermissions = false;
     std::string url;
+    std::filesystem::path extensionFolder;  // --web-extension: the folder of the web process extensions (Linux)
+    std::string extensionUserData;
     std::filesystem::path dataFolder;
     std::filesystem::path downloadFolder;
     std::filesystem::path iconPath;
@@ -272,6 +275,9 @@ bool parseSettings(int argc, char** argv, Settings& settings) {
             settings.allowPermissions = true;
         } else if (arg == "--url" && hasValue) {
             settings.url = argv[++i];
+        } else if (arg == "--web-extension" && i + 2 < argc) {
+            settings.extensionFolder = argv[++i];
+            settings.extensionUserData = argv[++i];
         } else if (arg == "--data-folder" && hasValue) {
             settings.dataFolder = argv[++i];
         } else if (arg == "--download-folder" && hasValue) {
@@ -434,6 +440,9 @@ int main(int argc, char** argv) {
             setDownloadChooser([folder = settings.downloadFolder](const std::string& name) -> std::optional<std::filesystem::path> {
                 return folder / name;
             });
+        }
+        if (!settings.extensionFolder.empty()) {
+            setWebProcessExtensions(WebProcessExtensions{settings.extensionFolder, settings.extensionUserData});
         }
         initializeWindowing();
         if (!settings.iconPath.empty()) {
